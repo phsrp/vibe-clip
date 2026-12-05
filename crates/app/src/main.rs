@@ -10,6 +10,8 @@
 // ui_kit's controls ("Inputs guide" in ui_kit.rs).
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
+mod account;
+mod account_ui;
 mod app_icons;
 mod archive;
 mod autostart;
@@ -17,6 +19,9 @@ mod away;
 mod canvas_ui;
 mod clipboard_ui;
 mod clips;
+mod cloud;
+mod cloud_sync;
+mod cloud_ui;
 mod collections;
 mod control;
 mod crop_ui;
@@ -45,6 +50,10 @@ mod glass;
 mod go_live;
 mod handoff;
 mod hover_play;
+mod import_apps;
+mod import_ui;
+#[cfg(windows)]
+mod key_hook;
 #[cfg(target_os = "macos")]
 mod key_tap;
 #[cfg(target_os = "linux")]
@@ -63,6 +72,7 @@ mod proxy;
 mod screenshot;
 mod service;
 mod sessions;
+mod steam_recording;
 mod settings;
 mod settings_ui;
 #[cfg(target_os = "macos")]
@@ -75,9 +85,11 @@ mod shell;
 mod shortcuts;
 mod sound;
 mod sources_ui;
+mod star;
 mod store;
 mod thumbs;
 mod tray;
+mod tray_badge;
 mod theme;
 mod transfer;
 mod time_field;
@@ -105,7 +117,7 @@ use std::time::{Duration, Instant, SystemTime};
 use egui::Color32;
 use handoff::Handoff;
 use service::{CaptureService, Evt};
-use settings::{Encoder, RecordSettings, SourceKind};
+use settings::{RecordSettings, SourceKind, VideoCodec};
 
 /// `VIBECLIP_DEBUG_GPU=1`: print the renderer's (wgpu's) warnings and
 /// errors, which are otherwise silent: a failed draw just leaves the window blank.
@@ -166,9 +178,16 @@ fn main() -> eframe::Result<()> {
     logfile::log_cursor();
     // The installer's hooks (install, update, uninstall) run the app with special
     // arguments and exit here; a downloaded update left uninstalled is put in
-    // place now. Does nothing in a development build.
+    // place now. Does nothing in a development build. Uninstalled, it no
+    // longer starts with Windows (nothing would be there to start).
     #[cfg(windows)]
-    velopack::VelopackApp::build().run();
+    velopack::VelopackApp::build()
+        .on_before_uninstall_fast_callback(|_| {
+            if let Err(e) = autostart::set(false) {
+                eprintln!("couldn't take Vibe Clip off the startup list: {e}");
+            }
+        })
+        .run();
     #[cfg(target_os = "linux")]
     if update_linux::apply_pending_at_launch() {
         return Ok(());
@@ -198,8 +217,11 @@ fn main() -> eframe::Result<()> {
     if !test_instance {
         proxy::forget_kept();
     }
-    // Started with the computer: straight to the tray.
-    let background = std::env::args().any(|a| a == autostart::BACKGROUND) && tray::available();
+    // Started with the computer: straight to the tray, unless it's set to
+    // open its window then (Settings' Start in the tray), so the settings
+    // are read before the window opens.
+    let settings = RecordSettings::load();
+    let background = std::env::args().any(|a| a == autostart::BACKGROUND) && settings.start_in_tray && tray::available();
     // Before anything talks to the desktop portal (screen capture, shortcuts),
     // which wants to know who we are, and needs our `.desktop` file for that.
     #[cfg(target_os = "linux")]
@@ -248,12 +270,13 @@ fn main() -> eframe::Result<()> {
         // as it starts, on its way to the tray (winit makes it the active
         // one by default, over whatever's in front). `with_active` above
         // doesn't do it here: on macOS it only counts for a window made
-        // visible, and eframe makes it hidden.
+        // visible, and eframe makes it hidden. Nor does it show in the Dock
+        // on its way there (see `shell::show_in_dock`).
         #[cfg(target_os = "macos")]
         event_loop_builder: background.then(|| {
             let hook: eframe::EventLoopBuilderHook = Box::new(|builder| {
-                use winit::platform::macos::EventLoopBuilderExtMacOS;
-                builder.with_activate_ignoring_other_apps(false);
+                use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+                builder.with_activate_ignoring_other_apps(false).with_activation_policy(ActivationPolicy::Accessory);
             });
             hook
         }),
@@ -276,7 +299,7 @@ fn main() -> eframe::Result<()> {
             #[cfg(target_os = "macos")]
             shell::centre_window_buttons(cc);
             ui_kit::apply(&cc.egui_ctx);
-            Ok(Box::new(App::new(cc.egui_ctx.clone(), instance, background)))
+            Ok(Box::new(App::new(cc.egui_ctx.clone(), instance, background, settings)))
         }),
     );
     // The window couldn't open because a system library is missing: say
@@ -581,9 +604,9 @@ struct App {
     /// Apps with a window, for the games-and-apps list: to add, and to show
     /// which are open. Refreshed while the Sources page shows.
     pub(crate) windowed_apps: Vec<capture::Device>,
-    /// Running games with anti-cheat, for adding to game capture's allowed
-    /// list (looked up when its menu opens).
-    pub(crate) anticheat_apps: Vec<(capture::Device, String)>,
+    /// Whether a window layer's app's sound can be recorded
+    /// (`capture::window_sound`), by app: asked once each.
+    pub(crate) window_sound: std::collections::HashMap<String, bool>,
     /// What the running capture records, to send it list changes live.
     capturing_video: Option<capture::VideoSource>,
     /// The audio sources the running capture has: those it started with,
@@ -659,6 +682,8 @@ struct App {
     pub(crate) copy_rx: std::sync::mpsc::Receiver<Result<(), String>>,
     /// An export or import of clips running (see `transfer.rs`).
     transfer: Option<transfer::Transfer>,
+    /// The Import clips dialog, while it's open.
+    pub(crate) import: Option<import_ui::ImportDialog>,
     /// The library's shared clips, the uploads and unshares running, the
     /// server being asked about links, and the Share with a link dialog
     /// (see `links.rs`).
@@ -666,6 +691,12 @@ struct App {
     link_jobs: Vec<links::Job>,
     link_checks: Vec<links::Check>,
     pub(crate) link_dialog: Option<links::Dialog>,
+    /// The Vibe Clip account this computer's signed in to, if any, and the
+    /// Plans dialog (see `account.rs`, `account_ui.rs`).
+    pub(crate) account: account::Account,
+    pub(crate) plans_dialog: Option<account_ui::PlansDialog>,
+    /// Cloud storage: what's up, what's going up (see `cloud_ui.rs`).
+    pub(crate) cloud: cloud_ui::CloudState,
     next_render_id: u64,
     /// Open "Rename clip" dialog.
     pub(crate) rename: Option<library::Rename>,
@@ -738,6 +769,8 @@ struct App {
     /// The frame it went to the tray in: a later one drawn while it's used
     /// says it's out (see `ui`).
     tray_frame: u64,
+    /// The card asking for a star, on this visit to the library (`star`).
+    star_visit: star::Visit,
     /// Until when the renderer's settled while out of sight, after the
     /// player or the editor let go of decoders (see `keep_open`).
     settle_until: Option<Instant>,
@@ -786,15 +819,19 @@ struct App {
     games: games::Tracker,
     /// Record whole sessions: when a game on the list opens and closes.
     sessions: sessions::Sessions,
+    /// Pause while Steam records: whether Steam is recording a game, and
+    /// clipping stopped for it.
+    steam: steam_recording::Watcher,
+    steam_pause: steam_recording::Pause,
     /// The game Discord shows, and since when, as its "elapsed" timer counts.
     presence_since: Option<(String, SystemTime)>,
 }
 
 impl App {
-    /// `background`: started with the computer, for the tray.
-    fn new(ctx: egui::Context, instance: Option<std::net::TcpListener>, background: bool) -> Self {
+    /// `background`: started with the computer, for the tray. `settings`:
+    /// as saved (`RecordSettings::load`).
+    fn new(ctx: egui::Context, instance: Option<std::net::TcpListener>, background: bool, settings: RecordSettings) -> Self {
         add_symbol_font(&ctx);
-        let settings = RecordSettings::load();
         let screen_placement = std::sync::Arc::new(std::sync::Mutex::new(settings.screen_placement()));
         // egui keeps the window's frame in step (on Wayland, drawn by winit).
         ctx.set_theme(settings.theme.preference());
@@ -817,6 +854,7 @@ impl App {
         let mut collections = collections::Collections::load(&settings.output_dir);
         let folded = library::FoldedDays::load(&settings.output_dir);
         let links = links::Links::load(&settings.output_dir);
+        let cloud = cloud_ui::CloudState::load(&settings.output_dir);
         collections.reconnect(&clips);
         // Assets of clips deleted in Finder go to the Bin.
         store::sweep_orphans(&settings.output_dir, &clips);
@@ -854,6 +892,11 @@ impl App {
         let to_tray = background && tray.is_some();
         #[cfg(not(any(windows, target_os = "macos")))]
         let _ = background;
+        // macOS: started out of the Dock for the tray (`main`), back in it.
+        #[cfg(target_os = "macos")]
+        if background && !to_tray {
+            shell::show_in_dock(true);
+        }
         let mut app = Self {
             page: Page::Clips,
             rec_state: RecState::default(),
@@ -891,13 +934,21 @@ impl App {
                         ctx.request_repaint();
                     }
                     let _ = p.set(found);
+                    // What makes and plays AV1 here, for Settings, Export,
+                    // Free up space and the player, which only read it:
+                    // trial encodes and decoders opened, so a moment, and
+                    // never on the window's thread.
+                    capture::av1_support();
+                    media::check_av1();
+                    capture::av1_decode_available();
+                    ctx.request_repaint();
                 });
                 problem
             },
             screens: capture::list_screens(),
             frame_size: None,
             windowed_apps: Vec::new(),
-            anticheat_apps: Vec::new(),
+            window_sound: std::collections::HashMap::new(),
             capturing_video: None,
             capturing_sources: Vec::new(),
             started_sources: Vec::new(),
@@ -935,10 +986,14 @@ impl App {
             copy_tx,
             copy_rx,
             transfer: None,
+            import: None,
             links,
             link_jobs: Vec::new(),
             link_checks: Vec::new(),
             link_dialog: None,
+            account: account::Account::load(),
+            plans_dialog: None,
+            cloud,
             next_render_id: 0,
             rename: None,
             selection: library::Selection::default(),
@@ -983,6 +1038,7 @@ impl App {
             to_front: false,
             unused_since: None,
             tray_frame: 0,
+            star_visit: Default::default(),
             settle_until: None,
             quitting: false,
             close_dialog: false,
@@ -997,8 +1053,18 @@ impl App {
             clipped_game: None,
             games,
             sessions: Default::default(),
+            steam: steam_recording::Watcher::new(),
+            steam_pause: Default::default(),
             presence_since: None,
         };
+        // A new install starts with the computer from its first launch (see
+        // `autostart::new_install`). Saved at once, so the next launch knows
+        // it's no new install, or that the installed app still has to do it.
+        if app.settings.autostart_pending && app.persist_settings {
+            app.settings.autostart_pending = !autostart::new_install();
+            app.saved_settings = app.settings.to_json();
+            RecordSettings::save_json(&app.saved_settings);
+        }
         // Dev aid: `VIBECLIP_OPEN_EDITOR=<clip>` opens the editor at launch, so the
         // editor can be checked without clicking through the library.
         if let Some(clip) = std::env::var_os("VIBECLIP_OPEN_EDITOR") {
@@ -1075,7 +1141,7 @@ impl App {
             proxy::prebuild(&app.ctx(), &clip);
         }
         // `VIBECLIP_OPEN_SOURCES=1` opens on the Sources page; naming
-        // sources (`=screen,webcam`) opens their cards too, `crop` the crop's page.
+        // sources (`=screen,webcam`, `window`: the first window layer's) opens their cards too, `crop` the crop's page.
         let open_sources = std::env::var_os("VIBECLIP_OPEN_SOURCES").is_some();
         if let Some(v) = std::env::var_os("VIBECLIP_OPEN_SOURCES") {
             app.page = Page::Sources;
@@ -1107,7 +1173,7 @@ impl App {
         // Never miss a moment: arm the buffer on launch (unless it can't work
         // yet, or the permissions screen is up: it starts when that closes).
         if app.settings.auto_start_buffer && !open_sources && !app.setup_open && app.permission != capture::Permission::Denied {
-            app.start_replay_buffer();
+            app.start_clipping_at_launch();
         }
         if demo::on() && demo::clipping_from_start() {
             app.start_replay_buffer();
@@ -1118,6 +1184,12 @@ impl App {
     fn refresh_clips(&mut self) {
         store::set_library(&self.settings.output_dir);
         self.clips = clips::scan(&self.settings.output_dir);
+        // The clips only in the cloud, in the library with the rest.
+        let only = self.cloud_only_clips(&self.clips);
+        if !only.is_empty() {
+            self.clips.extend(only);
+            self.clips.sort_by_key(|c| std::cmp::Reverse(c.captured_at()));
+        }
         self.library_version += 1;
         if self.collections.library() != self.settings.output_dir {
             self.collections = collections::Collections::load(&self.settings.output_dir);
@@ -1157,15 +1229,18 @@ impl App {
 
     /// Translate the UI's `RecordSettings` into the backend's `EncodeSettings`.
     fn encode_settings(&self) -> capture::EncodeSettings {
+        let codec = self.recording_codec();
+        let container_ext = if codec == VideoCodec::Av1 { "mp4" } else { self.settings.container.ext() };
         capture::EncodeSettings {
             output_dir: self.settings.output_dir.clone(),
-            container_ext: self.settings.container.ext().to_owned(),
+            container_ext: container_ext.to_owned(),
             fps: self.settings.fps,
             blend_samples: self.settings.blend_samples(),
             blend_shape: self.settings.blend_shape.into(),
-            video_bitrate_kbps: self.settings.video_bitrate_mbps * 1000,
+            video_bitrate_kbps: self.recording_mbps() * 1000,
             size: self.settings.video_size(),
-            use_hardware: self.settings.encoder != Encoder::Software,
+            codec: codec.into(),
+            encoder: self.settings.encoder.into(),
             replay_seconds: self.settings.replay_seconds,
             video: self.video_source(),
             away_screen: Some(self.away_screen.clone()),
@@ -1192,10 +1267,7 @@ impl App {
         if !capture::STREAMING || self.settings.stream.ready().next().is_none() {
             return None;
         }
-        // Over RTMPS where a service has it and ffmpeg can (asked once,
-        // and only for a service that has it).
-        let rtmps = self.settings.stream.ready().any(|d| d.service.server(true) != d.service.server(false)) && capture::stream::rtmps();
-        let destinations: Vec<_> = self.settings.stream.ready().filter_map(|d| d.destination(rtmps)).collect();
+        let destinations: Vec<_> = self.settings.stream.ready().filter_map(|d| d.destination()).collect();
         (!destinations.is_empty()).then(|| capture::stream::StreamSettings { destinations, status: self.stream_status.clone() })
     }
 
@@ -1267,14 +1339,20 @@ impl App {
     /// sources the scene shown doesn't have: they keep going, so switching
     /// to a scene with them shows them at once (taken out, a window's
     /// capture would start again, a page load again, a camera reopen).
+    /// The recording's own picture once: where the screen is, or where the
+    /// Display source drawn from it in the screen's stead is
+    /// (`recorded_visual`).
     fn layers_for_capture(&self) -> Vec<capture::Layer> {
         use capture::{Layer, LayerSource};
         use settings::LayerKey;
         let mut layers = Vec::new();
+        let recorded = self.recorded_visual();
         let outside = self.settings.outside_scene().into_iter().map(|l| (l, true));
         for (l, out) in outside.chain(self.settings.layer_order().into_iter().rev().map(|l| (l, false))) {
             match l {
-                LayerKey::Screen => layers.push(Layer { id: 0, source: LayerSource::Main }),
+                LayerKey::Screen if recorded.is_none() => layers.push(Layer { id: 0, source: LayerSource::Main }),
+                LayerKey::Screen => {}
+                LayerKey::Visual(key) if recorded == Some(key) => layers.push(Layer { id: 0, source: LayerSource::Main }),
                 LayerKey::Webcam(key) if capture::webcam::AVAILABLE => {
                     if let Some(w) = self.settings.webcam(key) {
                         let placement = if w.enabled && !out { w.placement.into() } else { capture::webcam::Placement::hidden() };
@@ -1288,7 +1366,7 @@ impl App {
                     placement.hidden |= out;
                     let source = match &d.visual {
                         Visual::Display { id, .. } => LayerSource::Display { id: id.clone(), placement },
-                        Visual::Window { app, .. } => LayerSource::Window { app: app.clone(), placement },
+                        Visual::Window { app, game_capture, .. } => LayerSource::Window { app: app.clone(), placement, hook: capture::GameHook { auto: *game_capture } },
                         Visual::Colour { rgba } => LayerSource::Colour { rgba: *rgba, placement },
                         Visual::Browser { url, width, height, css, .. } if capture::layers::BROWSER && url.len() > "https://".len() => LayerSource::Browser { url: url.clone(), width: *width, height: *height, css: css.clone(), placement },
                         Visual::Browser { .. } => continue,
@@ -1423,13 +1501,29 @@ impl App {
         capture::VideoSource::Screen { id: id.to_owned(), hook: self.game_hook(), method: self.settings.screen_capture.into() }
     }
 
-    /// When to use the game capture hook: the setting, and the games with
-    /// anti-cheat it's allowed on.
-    fn game_hook(&self) -> capture::GameHook {
-        capture::GameHook {
-            auto: self.settings.game_capture,
-            allowed: self.settings.game_capture_allowed.iter().map(|g| g.id.clone()).collect(),
+    /// The Display source drawn from the recording's own capture in the
+    /// screen's stead (see `RecordSettings::recorded_visual`), while that
+    /// capture records a display: one that shows that display. Only where
+    /// sources besides the screen are drawn at all.
+    pub(crate) fn recorded_visual(&self) -> Option<u64> {
+        match self.video_source() {
+            capture::VideoSource::Screen { id, .. } if capture::layers::MANY => self.settings.recorded_visual(&id),
+            _ => None,
         }
+    }
+
+    /// Where the recording's own picture goes: the screen's place, or the
+    /// Display source's drawn from it (`recorded_visual`).
+    fn capture_screen_placement(&self) -> capture::ScreenPlacement {
+        match self.recorded_visual().and_then(|key| self.settings.visual(key)) {
+            Some(d) => self.settings.visual_placement(d),
+            None => self.settings.screen_placement(),
+        }
+    }
+
+    /// When to use the game capture hook: the screen's Game capture switch.
+    fn game_hook(&self) -> capture::GameHook {
+        capture::GameHook { auto: self.settings.screen.game_capture }
     }
 
     /// The enabled audio sources, resolved for the capture backend ("default"
@@ -1485,6 +1579,8 @@ impl eframe::App for App {
             })
         {
             self.in_tray = false;
+            #[cfg(target_os = "macos")]
+            shell::show_in_dock(true);
         }
 
         self.navigate(&ctx);
@@ -1619,9 +1715,12 @@ impl eframe::App for App {
         self.rename_dialog(&ctx);
         self.collection_dialog(&ctx);
         self.delete_dialog(&ctx);
+        self.purge_dialog(&ctx);
         self.free_up_dialog(&ctx);
         self.delete_original_dialog(&ctx);
+        self.import_dialog(&ctx);
         self.link_dialog(&ctx);
+        self.plans_dialog(&ctx);
         self.close_dialog(&ctx);
         self.fork_notice(&ctx);
         self.keys_dialog(&ctx);
@@ -1941,8 +2040,8 @@ impl App {
                 settings::ShortcutAction::ToggleBuffer => self.toggle_buffer(),
                 settings::ShortcutAction::ToggleRecord => self.toggle_record(),
                 // Saved already, the moment the key went down.
-                settings::ShortcutAction::SaveClip if saved => self.clip_saving(),
-                settings::ShortcutAction::SaveClip => self.save_clip(),
+                settings::ShortcutAction::SaveClip | settings::ShortcutAction::MoreClip(_) if saved => self.clip_saving(),
+                a @ (settings::ShortcutAction::SaveClip | settings::ShortcutAction::MoreClip(_)) => self.save_clip_of(self.settings.shortcuts.clip_secs(a)),
                 // Taken already, the moment the key went down.
                 settings::ShortcutAction::Screenshot if saved => {}
                 settings::ShortcutAction::Screenshot => self.take_screenshot(),
@@ -1957,6 +2056,7 @@ impl App {
 
         self.pump_capture_events();
         self.follow_sessions();
+        self.follow_steam();
         let capturing = games::Capturing { buffer: self.rec_state.clipping.then_some(self.settings.replay_seconds), record: self.rec_state.recording };
         self.games.set(capturing, &self.listed_apps());
         // Games found by how they run (Vibe Clip): remembered, their icons kept.
@@ -1984,6 +2084,8 @@ impl App {
         self.import_dropped(ctx);
         self.pump_transfer();
         self.pump_links();
+        self.pump_account(ctx);
+        self.pump_cloud(ctx);
         // Every frame, not just while the Sources page draws: leaving the page must
         // stop the meters' capture, or macOS keeps showing its recording indicator.
         self.ensure_level_monitor();
@@ -1995,6 +2097,7 @@ impl App {
         self.watch_stream();
         self.refit_boxes();
         self.sync_video_sounds();
+        self.sync_window_sounds();
         // A locked button clicked anywhere: why, in a toast, as a locked
         // setting says it.
         if let Some(why) = ui_kit::take_locked_click(ctx) {
@@ -2004,7 +2107,7 @@ impl App {
             Some(w) if w.enabled => w.placement.into(),
             _ => capture::webcam::Placement::hidden(),
         };
-        *self.screen_placement.lock().unwrap() = self.settings.screen_placement();
+        *self.screen_placement.lock().unwrap() = self.capture_screen_placement();
         self.refresh_visual_pictures();
         let layers = self.layers_for_capture();
         {
@@ -2048,7 +2151,8 @@ impl App {
     /// Do what the tray (or another launch) asked.
     fn pump_tray(&mut self, ctx: &egui::Context) {
         let Some(tray) = &self.tray else { return };
-        tray.update(self.rec_state.clipping);
+        let status = tray::Status::of(self.rec_state.clipping, self.rec_state.recording, self.rec_state.streaming);
+        tray.update(self.rec_state.clipping, status);
         for cmd in tray.take() {
             match cmd {
                 tray::Cmd::Open => self.show_window(ctx),
@@ -2111,6 +2215,9 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        // macOS: out of the Dock too, as menu bar apps are.
+        #[cfg(target_os = "macos")]
+        shell::show_in_dock(false);
     }
 
     fn show_window(&mut self, ctx: &egui::Context) {
@@ -2122,6 +2229,10 @@ impl App {
             ctx.request_repaint();
             return;
         }
+        // macOS: back in the Dock first, so the window comes back as an
+        // ordinary app's and `Focus` can make it the active one.
+        #[cfg(target_os = "macos")]
+        shell::show_in_dock(true);
         // Restored too, where the tray minimizes it (`hide_window`).
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -2288,12 +2399,28 @@ impl App {
         let p = theme::pal(ui);
         let fps = b.rate / b.looks.max(1);
         let missed = s.missed.min(b.rate);
+        // Each Display and Window source is blended on its own too
+        // (`capture::BLEND_EVERY_SOURCE`): the one that fell behind, and
+        // the one whose pictures are told, are said by name.
+        let several = b.sources > 1;
+        // What a source is called. The recording's own capture is the
+        // screen, or the Display source drawn from it in the screen's stead
+        // (#64): that one's name, then.
+        let recorded = self.recorded_visual();
+        let title = |id| self.settings.layer_title(capture_layer(id, recorded));
+        let told_screen = capture_layer(b.told, recorded) == settings::LayerKey::Screen;
+        // One source, but not the screen (a scene with a Display or Window
+        // source in its stead): that source is said, not the screen.
+        let only = if several || told_screen { "the screen".to_owned() } else { title(b.told) };
+        let looks_at = if several { format!("each of its {} captured sources (the screen, and each display and window shown)", b.sources) } else { only.clone() };
         if missed > 0 {
-            let text = format!("Blending missed {missed} of {} fps", b.rate);
+            let who = title(s.missed_by);
+            let text = if several { format!("Blending {who} missed {missed} of {} fps", b.rate) } else { format!("Blending missed {missed} of {} fps", b.rate) };
+            let whose = if several { format!("{who}'s") } else { format!("{only}'s") };
             let tip = format!(
-                "{text}: in the last second, {missed} of the screen's pictures came too late for their frame, or were dropped while the computer was busy. \
+                "{text}: in the last second, {missed} of {whose} pictures came too late for their frame, or were dropped while the computer was busy. \
                  Those frames reused the picture before: their motion blur is made of fewer pictures.\n\n\
-                 Each {fps} fps frame blends {} looks at the screen, {} a second. Fewer looks, or a lower resolution, give it less to do. Click to open Settings.",
+                 Each {fps} fps frame blends {} looks at {looks_at}, {} a second. Fewer looks, or a lower resolution, give it less to do. Click to open Settings.",
                 b.looks, b.rate,
             );
             let shown = if compact { format!("{}  {missed} missed", egui_phosphor::regular::WARNING) } else { format!("{}  {text}", egui_phosphor::regular::WARNING) };
@@ -2327,10 +2454,15 @@ impl App {
                 b.rate
             )
         };
-        let tip = format!(
-            "Each {fps} fps frame blends {} looks at the screen, whether or not anything on it changed: in the last second, {blended}. The screen showed {pictures} in it: {each}",
-            b.looks
-        );
+        // With several, one source's pictures are told: the screen's while
+        // the scene shows it, else the busiest's.
+        let shown = if several || !told_screen { title(b.told) } else { "The screen".to_owned() };
+        let mut tip = format!("Each {fps} fps frame blends {} looks at {looks_at}, whether or not anything changed: in the last second, {blended}. {shown} showed {pictures} in it: {each}", b.looks);
+        // Where only the screen is blended, a display or window shown is
+        // said not to be.
+        if !capture::BLEND_EVERY_SOURCE && self.layers_for_capture().iter().any(|l| l.source.frame_blended() && l.shown()) {
+            tip.push_str("\n\nDisplay and Window sources aren't blended on this system yet: each frame shows their newest picture.");
+        }
         ui.add_space(6.0);
         ui.add(egui::Label::new(theme::text(text, 13.0, theme::W::Medium).color(p.text3)).sense(egui::Sense::hover())).on_hover_text(tip);
     }
@@ -2421,35 +2553,32 @@ impl App {
         }
     }
 
+    /// Whether [`App::permission_banner`] has something to say.
+    pub(crate) fn notice_up(&self) -> bool {
+        let screen = cfg!(target_os = "macos") && self.permission == capture::Permission::Denied;
+        matches!(self.ffmpeg_problem.get(), Some(Some(_))) || screen
+    }
+
+    /// Above the library: what stops Vibe Clip from clipping, if anything
+    /// (ffmpeg missing; on macOS, Screen Recording not allowed).
     fn permission_banner(&mut self, ui: &mut egui::Ui) {
         if let Some(Some(problem)) = self.ffmpeg_problem.get() {
             ui.add_space(8.0);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
+            let p = theme::pal(ui);
+            egui::Frame::new().fill(p.raise).corner_radius(ui_kit::CARD_RADIUS).inner_margin(egui::Margin::symmetric(16, 14)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.colored_label(ui.visuals().warn_fg_color, problem);
+                ui.horizontal_top(|ui| {
+                    ui.label(theme::text(egui_phosphor::regular::WARNING, 20.0, theme::W::Regular).color(p.warn));
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(theme::text(problem, 13.5, theme::W::Regular).color(p.text)).wrap());
+                });
             });
         }
-        if self.permission != capture::Permission::Denied {
-            return;
+        #[cfg(target_os = "macos")]
+        if self.permission == capture::Permission::Denied {
+            ui.add_space(8.0);
+            self.screen_notice(ui);
         }
-        ui.add_space(8.0);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                "Vibe Clip needs Screen Recording permission before it can capture.",
-            );
-            ui.horizontal(|ui| {
-                if ui.button("Grant permission").clicked() {
-                    capture::request_screen_permission();
-                    self.permission = capture::screen_permission();
-                }
-                if ui.button("Open System Settings").clicked() {
-                    open_screen_settings();
-                }
-                ui.weak("Already enabled it? Quit and reopen the app.");
-            });
-        });
     }
 }
 
@@ -2462,6 +2591,12 @@ impl App {
     /// Open the editor on `clip`; from the player, `from` where it was, with
     /// what it hands over (refused while recording: then that's dropped).
     pub(crate) fn open_editor_at(&mut self, clip: PathBuf, from: Option<viewer::Resume>, handoff: Handoff) {
+        // Only in the cloud: it plays from there while it comes here, and the
+        // editor opens once it's here.
+        if self.clips.iter().any(|c| c.path == clip && c.cloud_only()) {
+            self.edit_cloud_clip(clip);
+            return;
+        }
         if self.rec_state.recording {
             self.toast_error("Stop recording before editing a clip.");
             return;
@@ -2493,8 +2628,14 @@ impl App {
 
     /// A viewer for this clip: its "Saving your edit" screen while an edit
     /// of it is still being written (what was handed over goes: the clip's
-    /// file is about to be replaced), the clip otherwise.
-    fn viewer_for(&self, clip: &std::path::Path, resume: Option<viewer::Resume>, handoff: Handoff) -> viewer::Viewer {
+    /// file is about to be replaced), from the cloud when it's only there,
+    /// the clip otherwise.
+    fn viewer_for(&mut self, clip: &std::path::Path, resume: Option<viewer::Resume>, handoff: Handoff) -> viewer::Viewer {
+        // Opened: Keep on this computer counts from now.
+        self.cloud.index.used(clip);
+        if let Some(id) = self.clips.iter().find(|c| c.path == clip).and_then(|c| c.cloud.clone()) {
+            return self.cloud_viewer(clip, &id, resume, handoff);
+        }
         if self.renders.iter().any(|j| !j.as_new && j.source == clip) {
             viewer::Viewer::saving(clip, resume)
         } else {
@@ -2503,7 +2644,8 @@ impl App {
     }
 
     fn viewer_page(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        let delete_label = self.delete_label(None);
+        let delete_label = self.viewer.as_ref().map(|v| self.delete_word(&[v.clip().to_path_buf()])).unwrap_or_default();
+        let delete_from_cloud = self.viewer.as_ref().and_then(|v| self.clips.iter().find(|c| c.path == v.clip())).is_some_and(|c| self.can_delete_from_cloud(c));
         let saving = self.viewer.as_ref().and_then(|v| self.renders.iter().find(|j| !j.as_new && j.source == v.clip())).map(|j| j.progress());
         let link = self.viewer.as_ref().and_then(|v| self.link_state(v.clip())).map(|s| {
             use egui_phosphor::regular as icon;
@@ -2529,18 +2671,25 @@ impl App {
         let mut collections: Vec<(String, String, bool)> =
             self.collections.list().iter().map(|c| (c.id.clone(), c.name.clone(), self.collections.contains(&c.id, v.clip()))).collect();
         collections.sort_by_key(|(_, name, _)| name.to_lowercase());
+        // Played from Recently deleted.
+        let deleted = v.cloud_id().is_some_and(|id| self.cloud.remote_of(id).is_some_and(|r| r.deleted_at.is_some()));
         let nav = viewer::Nav {
             previous: at.and_then(|i| i.checked_sub(1)).map(|i| list[i].path.clone()),
             next: at.and_then(|i| list.get(i + 1)).map(|c| c.path.clone()),
             position: at.map(|i| (i + 1, list.len())),
             collections,
             delete_label,
+            delete_from_cloud,
             saving,
             linked: self.links.get(v.clip()).is_some(),
             link,
+            cloud_only: deleted || self.clips.iter().any(|c| c.path == v.clip() && c.cloud_only()),
+            deleted,
         };
         let from = v.at();
         let outcome = v.ui(ui, &nav);
+        // A marker added or taken away: the clip's cloud copy has it too.
+        let marked = v.take_marked().then(|| v.clip().to_path_buf());
         if let Some((volume, muted)) = viewer::volume(ui.ctx()) {
             (self.settings.player_volume, self.settings.player_muted) = (volume, muted);
         }
@@ -2552,6 +2701,10 @@ impl App {
                 self.viewer = None; // drops the player: stops audio and decoders
                 self.page = Page::Clips;
             }
+            viewer::ViewerOutcome::Edit if self.clips.iter().any(|c| c.path == v.clip() && c.cloud_only()) => {
+                let clip = v.clip().to_path_buf();
+                self.edit_cloud_clip(clip);
+            }
             viewer::ViewerOutcome::Edit => {
                 let clip = v.clip().to_path_buf();
                 self.reveal_clip = Some(clip.clone());
@@ -2562,7 +2715,29 @@ impl App {
                     self.edit_return = Some(clip);
                 }
             }
-            viewer::ViewerOutcome::Open(clip) => self.viewer = Some(self.viewer_for(&clip, None, Handoff::default())),
+            viewer::ViewerOutcome::Open(clip) => {
+                let next = self.viewer_for(&clip, None, Handoff::default());
+                self.viewer = Some(next);
+            }
+            viewer::ViewerOutcome::Restore => {
+                if let Some(id) = v.cloud_id().map(str::to_owned) {
+                    let ctx = ui.ctx().clone();
+                    self.restore(&ctx, id);
+                }
+            }
+            viewer::ViewerOutcome::DeleteNow => {
+                // Back in Recently deleted, asked first ("Delete for good?").
+                if let Some(id) = v.cloud_id().map(str::to_owned) {
+                    self.viewer = None;
+                    self.page = Page::Clips;
+                    self.library_filter = library::Filter::Deleted;
+                    self.cloud.confirm_purge = Some(vec![id]);
+                }
+            }
+            viewer::ViewerOutcome::Download => {
+                let clip = v.clip().to_path_buf();
+                self.download_clips(&[clip]);
+            }
             viewer::ViewerOutcome::InCollection(id, add) => {
                 let clip = v.clip().to_path_buf();
                 self.put_in_collection(&[clip], &id, add);
@@ -2579,6 +2754,10 @@ impl App {
                 let clip = v.clip().to_path_buf();
                 self.delete_clips(&[clip]);
             }
+            viewer::ViewerOutcome::DeleteFromCloud => {
+                let clip = v.clip().to_path_buf();
+                self.delete_from_cloud(&[clip]);
+            }
             viewer::ViewerOutcome::FreeUp => {
                 let clip = v.clip().to_path_buf();
                 self.ask_free_up(&[clip]);
@@ -2594,11 +2773,18 @@ impl App {
                 }
             }
             viewer::ViewerOutcome::Keys => self.show_keys = Some(shell::Keys::Player),
+            viewer::ViewerOutcome::DragOut if v.cloud_id().is_some() => {
+                let clip = v.clip().to_path_buf();
+                self.only_in_cloud_toast(vec![clip]);
+            }
             viewer::ViewerOutcome::DragOut => {
                 let clip = v.clip().to_path_buf();
                 let preview = self.clips.iter().find(|c| c.path == clip).and_then(thumbs::cached_jpeg);
                 self.drag_out(ui.ctx(), frame, vec![clip], preview);
             }
+        }
+        if let Some(clip) = marked {
+            self.push_details(&clip);
         }
     }
 
@@ -2685,7 +2871,13 @@ impl App {
     /// that name instead of updating this clip's edit. `then`: once it's
     /// saved, free up the space the original takes this way.
     fn start_render(&mut self, target: store::EditTarget, info: media::ClipInfo, edit: media::Edit, new_name: Option<String>, then: Option<store::FreeUp>) {
-        let ext = target.clip.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or("mp4".into());
+        let mut ext = target.clip.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or("mp4".into());
+        // A new clip that's AV1 is an MP4: ffmpeg writes no AV1 into MOV.
+        // (Made in place, a MOV clip stays one, and so H.264: see
+        // `media::Output::made_here`.)
+        if new_name.is_some() && edit.output.resolved_codec(&info) == media::VideoCodec::Av1 && media::can_export_av1() != Some(false) {
+            ext = "mp4".into();
+        }
         // As new: straight to the new file, no history, next to the clip in
         // the same game's folder. In place: see `render_in_place`.
         let new_dest = match &new_name {
@@ -2851,6 +3043,21 @@ fn keep_date(path: &std::path::Path, made: Option<std::time::SystemTime>) {
     }
 }
 
+/// Which source the capture's layer `id` is, as `App::layers_for_capture`
+/// numbers them: 0 the recording's own capture, which is the screen, or the
+/// Display source drawn from it in the screen's stead (`recorded`:
+/// `App::recorded_visual`); webcams `1 << 32 | key`; the rest
+/// `2 << 32 | key`.
+fn capture_layer(id: u64, recorded: Option<u64>) -> settings::LayerKey {
+    use settings::LayerKey;
+    let key = id & 0xffff_ffff;
+    match id >> 32 & 0xffff {
+        0 => recorded.map_or(LayerKey::Screen, LayerKey::Visual),
+        1 => LayerKey::Webcam(key),
+        _ => LayerKey::Visual(key),
+    }
+}
+
 /// Names in a list as said: "Twitch", "Twitch and YouTube", "Twitch,
 /// YouTube and Kick".
 pub(crate) fn words_and(names: &[String]) -> String {
@@ -2914,7 +3121,7 @@ impl App {
             }
             demo::Action::Shortcut(settings::ShortcutAction::ToggleBuffer) => self.toggle_buffer(),
             demo::Action::Shortcut(settings::ShortcutAction::ToggleRecord) => self.toggle_record(),
-            demo::Action::Shortcut(settings::ShortcutAction::SaveClip) => self.save_clip(),
+            demo::Action::Shortcut(a @ (settings::ShortcutAction::SaveClip | settings::ShortcutAction::MoreClip(_))) => self.save_clip_of(self.settings.shortcuts.clip_secs(a)),
             demo::Action::Shortcut(settings::ShortcutAction::Screenshot) => self.take_screenshot(),
         }
     }
@@ -2964,14 +3171,21 @@ impl App {
         }
     }
 
+    /// Save a clip of all that clipping keeps.
     fn save_clip(&mut self) {
+        self.save_clip_of(None);
+    }
+
+    /// Save a clip of the last `secs` (all that's kept when that's less, or
+    /// for `None`): a Save clip shortcut with a length of its own.
+    fn save_clip_of(&mut self, secs: Option<u32>) {
         if !self.rec_state.clipping {
             return;
         }
         // Its moment is taken at once; the Saved event lands it in the library.
         // Another can be saved while it's still being written.
         let dir = self.clip_folder();
-        self.service.save_clip(dir, self.games.clip_details());
+        self.service.save_clip(dir, self.games.clip_details(), secs);
         sound::play_saved(&self.settings.save_sound);
         self.clip_saving();
     }
@@ -3052,6 +3266,48 @@ impl App {
             sessions::Do::Record => self.start_recording(),
             sessions::Do::Stop => self.stop_recording(),
             sessions::Do::Nothing => {}
+        }
+    }
+
+    /// Pause while Steam records is on, and can work: never in a test
+    /// instance or a demo.
+    fn steam_pause_on(&self) -> bool {
+        self.settings.pause_for_steam && self.persist_settings && self.demo.is_none()
+    }
+
+    /// Start clipping as "Start clipping when Vibe Clip opens" does: now,
+    /// unless Steam is recording a game and Pause while Steam records is
+    /// on, then once Steam is done.
+    pub(crate) fn start_clipping_at_launch(&mut self) {
+        if self.steam_pause_on() {
+            self.steam.watch(true);
+            self.steam.look();
+            if self.steam.recording().is_some() {
+                self.steam_pause.wait();
+                logfile::tell("Clipping waits for Steam's recording to end");
+                return;
+            }
+        }
+        self.start_replay_buffer();
+    }
+
+    /// Pause while Steam records (see `steam_recording.rs`): clipping stops
+    /// while Steam records a game, and starts again after, if it ran.
+    /// Recording and streaming go on.
+    fn follow_steam(&mut self) {
+        let on = self.steam_pause_on();
+        self.steam.watch(on);
+        let steam = on && self.steam.recording().is_some();
+        match self.steam_pause.step(on, steam, self.rec_state.clipping, self.saving == 0) {
+            steam_recording::Do::Pause => {
+                logfile::tell("Clipping paused: Steam is recording");
+                self.stop_clipping();
+            }
+            steam_recording::Do::Resume => {
+                logfile::tell(if on { "Clipping starts again: Steam's recording ended" } else { "Clipping starts again: Pause while Steam records was turned off" });
+                self.start_replay_buffer();
+            }
+            steam_recording::Do::Nothing => {}
         }
     }
 
@@ -3218,6 +3474,7 @@ impl App {
                     self.refresh_clips();
                     let title = self.clips.iter().find(|c| c.path == path).map(|c| c.title()).unwrap_or_else(|| file_stem(&path));
                     self.toast_action(egui_phosphor::regular::CHECK_CIRCLE, format!("Saved {title}"), "Play", shell::ToastAction::Show(path.clone()));
+                    self.settings.star.saved_one();
                     // Showing another game's clips: show this one too.
                     self.library_filter.reveal(&self.clips, &self.collections, &self.links, &path);
                 }
@@ -3227,6 +3484,7 @@ impl App {
                     self.refresh_clips();
                     let copied = if copied { " and copied" } else { "" };
                     self.toast_action(egui_phosphor::regular::CAMERA, format!("Screenshot saved{copied}"), "View", shell::ToastAction::Show(path.clone()));
+                    self.settings.star.saved_one();
                     self.library_filter.reveal(&self.clips, &self.collections, &self.links, &path);
                     if self.library_kind == library::ShowKind::Clips {
                         self.library_kind = library::ShowKind::All;
@@ -3241,16 +3499,6 @@ impl App {
                 Evt::Notice(e) => self.toast_error(e),
             }
         }
-    }
-}
-
-/// Open the macOS Screen Recording privacy pane directly.
-pub(crate) fn open_screen_settings() {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open")
-            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-            .spawn();
     }
 }
 
@@ -3326,5 +3574,32 @@ mod state_tests {
         assert!(r.has(capture::Mode::Stream) && !r.has(capture::Mode::Record));
         assert_eq!(r.with(capture::Mode::Stream, false), s(true, false, false));
         assert_eq!(words_and(&["Twitch".into(), "YouTube".into(), "Kick".into()]), "Twitch, YouTube and Kick");
+    }
+
+    /// The blending status names the source whose pictures it tells, or
+    /// that fell behind, by the capture's layer id: the recording's own
+    /// capture (0) is the screen, but a Display source drawn from it in the
+    /// screen's stead (#64) is called what that source is.
+    #[test]
+    fn a_display_in_the_screens_stead_is_named_as_itself() {
+        use settings::{LayerKey, Visual, VisualCfg};
+        let mut s = settings::RecordSettings::default();
+        let mut display = VisualCfg::new(3, Visual::Display { id: "D1".into(), name: "D1".into() });
+        display.title = Some("Left monitor".into());
+        s.visuals.push(display);
+        s.visuals.push(VisualCfg::new(4, Visual::Window { app: "game.exe".into(), name: "Game".into(), sound: false, game_capture: true }));
+        // A scene without the screen: the Display source of the display
+        // recorded is drawn from its capture.
+        s.layer_order = vec![LayerKey::Visual(4), LayerKey::Visual(3)];
+        let recorded = s.recorded_visual("D1");
+        assert_eq!(capture_layer(0, recorded), LayerKey::Visual(3));
+        assert_eq!(s.layer_title(capture_layer(0, recorded)), "Left monitor");
+        assert_eq!(s.layer_title(capture_layer(2 << 32 | 4, recorded)), "Window");
+        assert_eq!(capture_layer(1 << 32 | 7, recorded), LayerKey::Webcam(7));
+        // With the screen in the scene, it's the screen.
+        s.layer_order.push(LayerKey::Screen);
+        let recorded = s.recorded_visual("D1");
+        assert_eq!(capture_layer(0, recorded), LayerKey::Screen);
+        assert_eq!(s.layer_title(capture_layer(0, recorded)), "Screen");
     }
 }

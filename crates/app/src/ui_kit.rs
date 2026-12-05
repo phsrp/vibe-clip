@@ -499,6 +499,9 @@ pub enum Kind {
 pub struct Btn<'a> {
     kind: Kind,
     icon: Option<&'a str>,
+    /// A picture in the icon's place, this many points: a mark that's shown
+    /// as its maker draws it (GitHub's), in its own colours.
+    image: Option<(egui::TextureId, Vec2)>,
     /// The icon is from the filled set (`egui_phosphor::fill`), so it's drawn in that family.
     filled: bool,
     label: String,
@@ -522,6 +525,7 @@ impl<'a> Btn<'a> {
         Self {
             kind,
             icon: None,
+            image: None,
             filled: false,
             label: label.into(),
             trail: None,
@@ -563,6 +567,13 @@ impl<'a> Btn<'a> {
     }
     pub fn with_icon(mut self, icon: &'a str) -> Self {
         self.icon = Some(icon);
+        self
+    }
+    /// A picture in the icon's place, `size` points: drawn as it is (its
+    /// own colours, not the label's), faded only while the button can't be
+    /// used.
+    pub fn with_image(mut self, tex: egui::TextureId, size: Vec2) -> Self {
+        self.image = Some((tex, size));
         self
     }
     pub fn filled(mut self) -> Self {
@@ -620,6 +631,12 @@ impl<'a> Btn<'a> {
         if self.locked.is_some() { Some(icon::LOCK_SIMPLE) } else { self.icon }
     }
 
+    /// Its picture as drawn: none while it's locked (the lock shows), nor
+    /// beside an icon.
+    fn shown_image(&self) -> Option<(egui::TextureId, Vec2)> {
+        self.image.filter(|_| self.shown_icon().is_none())
+    }
+
     /// How wide it's drawn this frame (its width eases to fit its words).
     /// Needs an [`Btn::id`] to match what [`Btn::show`] draws.
     pub fn width(&self, ui: &egui::Ui) -> f32 {
@@ -636,7 +653,7 @@ impl<'a> Btn<'a> {
         let icon_size = if self.small { 14.0 } else { 15.5 };
         let text_w = |t: &str, f: FontId| ui.painter().layout_no_wrap(t.to_owned(), f, Color32::PLACEHOLDER).size().x;
         let label_w = (!self.label.is_empty()).then(|| text_w(&self.label, theme::font(size, W::Medium)));
-        let icon_w = self.shown_icon().map(|i| text_w(i, self.icon_font(icon_size)));
+        let icon_w = self.shown_icon().map(|i| text_w(i, self.icon_font(icon_size))).or(self.shown_image().map(|(_, s)| s.x));
         let trail_w = self.trail.map(|i| text_w(i, FontId::proportional(icon_size - 1.5)));
         let keys_w = self.keys.as_ref().map(|k| key_hint_width(ui, k, 11.0));
         let only_icon = label_w.is_none() && trail_w.is_none() && keys_w.is_none();
@@ -646,7 +663,7 @@ impl<'a> Btn<'a> {
         if only_icon {
             return h;
         }
-        let pad_l = if self.shown_icon().is_some() { 10.0 } else if self.small { 9.0 } else { 12.0 };
+        let pad_l = if icon_w.is_some() { 10.0 } else if self.small { 9.0 } else { 12.0 };
         let pad_r = if self.keys.is_some() || self.trail.is_some() { 8.0 } else if self.small { 9.0 } else { 12.0 };
         let parts: Vec<f32> = [icon_w, label_w, trail_w, keys_w].into_iter().flatten().collect();
         let content = parts.iter().sum::<f32>() + 7.0 * (parts.len().max(1) - 1) as f32;
@@ -661,15 +678,17 @@ impl<'a> Btn<'a> {
         let icon_size = if self.small { 14.0 } else { 15.5 };
         let galley = (!self.label.is_empty()).then(|| ui.painter().layout_no_wrap(self.label.clone(), font.clone(), Color32::PLACEHOLDER));
         let icon_g = self.shown_icon().map(|i| ui.painter().layout_no_wrap(i.to_owned(), self.icon_font(icon_size), Color32::PLACEHOLDER));
+        let image = self.shown_image();
+        let icon_w = icon_g.as_ref().map(|g| g.size().x).or(image.map(|(_, s)| s.x));
         let trail_g = self.trail.map(|i| ui.painter().layout_no_wrap(i.to_owned(), FontId::proportional(icon_size - 1.5), Color32::PLACEHOLDER));
         let keys_w = self.keys.as_ref().map_or(0.0, |k| key_hint_width(ui, k, 11.0));
         let gap = 7.0;
         let only_icon = galley.is_none() && trail_g.is_none() && self.keys.is_none();
-        let pad_l = if only_icon { 0.0 } else if self.shown_icon().is_some() { 10.0 } else if self.small { 9.0 } else { 12.0 };
+        let pad_l = if only_icon { 0.0 } else if icon_w.is_some() { 10.0 } else if self.small { 9.0 } else { 12.0 };
         let pad_r = if only_icon { 0.0 } else if self.keys.is_some() || self.trail.is_some() { 8.0 } else if self.small { 9.0 } else { 12.0 };
         let mut content = 0.0;
         let mut parts = 0;
-        for w in [icon_g.as_ref().map(|g| g.size().x), galley.as_ref().map(|g| g.size().x), trail_g.as_ref().map(|g| g.size().x), (keys_w > 0.0).then_some(keys_w)].into_iter().flatten() {
+        for w in [icon_w, galley.as_ref().map(|g| g.size().x), trail_g.as_ref().map(|g| g.size().x), (keys_w > 0.0).then_some(keys_w)].into_iter().flatten() {
             content += w;
             parts += 1;
         }
@@ -704,11 +723,18 @@ impl<'a> Btn<'a> {
             let painter = ui.painter_at(rect);
             // Centred: in the button's width as it is (a minimum width, or
             // one still catching up with new words).
-            let mut x = if only_icon { rect.center().x - icon_g.as_ref().map_or(0.0, |g| g.size().x) / 2.0 } else { rect.center().x - (pad_l + content + pad_r) / 2.0 + pad_l };
+            let mut x = if only_icon { rect.center().x - icon_w.unwrap_or(0.0) / 2.0 } else { rect.center().x - (pad_l + content + pad_r) / 2.0 + pad_l };
             let cy = rect.center().y;
             if let Some(g) = icon_g {
                 painter.galley(Pos2::new(x, cy - g.size().y / 2.0), g.clone(), fg);
                 x += g.size().x + gap;
+            } else if let Some((tex, size)) = image {
+                // On whole pixels, so a picture made for this size stays sharp.
+                use egui::emath::GuiRounding as _;
+                let at = Rect::from_min_size(Pos2::new(x, cy - size.y / 2.0), size).round_to_pixels(painter.pixels_per_point());
+                let tint = if usable { Color32::WHITE } else { theme::fade(Color32::WHITE, 0.38) };
+                painter.image(tex, at, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), tint);
+                x += size.x + gap;
             }
             if let Some(g) = galley {
                 painter.galley(Pos2::new(x, cy - g.size().y / 2.0), g.clone(), fg);
@@ -819,13 +845,16 @@ pub fn key_text(keys: &[String]) -> String {
             other => other,
         };
         let is_sym = sym != k.as_str();
-        if i > 0 && !is_sym && !keys[i - 1].is_empty() && !matches!(keys[i - 1].as_str(), "Option" | "Cmd" | "Shift" | "Control") {
-            s.push(' ');
+        // One space after a word, before the next key ("Alt F10"; on Windows
+        // and Linux before a symbol too: "Ctrl ⇧S"). None after a symbol,
+        // which runs into the key after it ("⇧S", "⌥F10").
+        if i > 0 {
+            let after_word = !keys[i - 1].is_empty() && !matches!(keys[i - 1].as_str(), "Option" | "Cmd" | "Shift" | "Control");
+            if after_word && (!is_sym || !cfg!(target_os = "macos")) {
+                s.push(' ');
+            }
         }
         s.push_str(sym);
-        if !is_sym && i + 1 < keys.len() && !cfg!(target_os = "macos") {
-            s.push(' ');
-        }
     }
     s
 }
@@ -1169,6 +1198,11 @@ impl<'a> Item<'a> {
     }
     pub fn tip(mut self, t: impl Into<String>) -> Self {
         self.tip = Some(t.into());
+        self
+    }
+    /// A tip only where there's one to give.
+    pub fn tip_opt(mut self, t: Option<String>) -> Self {
+        self.tip = t;
         self
     }
 
@@ -1971,7 +2005,22 @@ fn shift(shape: &mut egui::Shape, offset: Vec2, opacity: f32) {
     }
 }
 
-/// A dialog: a scrim over the window, the box coming into focus.
+/// How near a dialog comes to the window's top and bottom: one taller than
+/// the room between scrolls.
+const DIALOG_EDGE: f32 = 24.0;
+/// The least room a dialog is given, however short the window.
+const DIALOG_MIN_ROOM: f32 = 120.0;
+/// How far a dialog that scrolls reaches into the box's right margin, for
+/// its bar to sit there rather than over what's in it.
+const DIALOG_GUTTER: f32 = 18.0;
+
+/// A dialog: a scrim over the window, the box coming into focus. As tall as
+/// what's in it, up to the window's height less a margin above and below.
+/// What's taller scrolls as a whole, its buttons last, so every choice is
+/// passed on the way to them: a list that scrolled under buttons that
+/// stayed put hid some of its choices (Import clips' OBS Studio, under
+/// NVIDIA and Discord), and the buttons acted on them unseen. While there's
+/// more, its bar shows and its edge fades.
 pub fn dialog<R>(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> egui::ModalResponse<R> {
     let p = theme::ctx_pal(ctx);
     let id = egui::Id::new(id);
@@ -1988,6 +2037,8 @@ pub fn dialog<R>(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mu
         d.insert_temp(id.with("seen"), pass);
         d.insert_temp(id.with("born"), born);
     });
+    // Opened this frame (still so when the frame's laid out again).
+    let opened = born == now;
     let x = focus_since(ctx, born);
     let frame = egui::Frame::new()
         .fill(p.pop)
@@ -1995,15 +2046,75 @@ pub fn dialog<R>(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mu
         .stroke(Stroke::new(1.0, if p.dark { Color32::from_white_alpha(18) } else { Color32::from_black_alpha(20) }))
         .shadow(ctx.global_style().visuals.popup_shadow)
         .inner_margin(Margin { left: 18, right: 18, top: 18, bottom: 14 });
+    // The room it has: the window's height, less a margin above and below
+    // and the box's own.
+    let room = (ctx.content_rect().height() - 2.0 * DIALOG_EDGE - frame.inner_margin.sum().y - 2.0 * frame.stroke.width).max(DIALOG_MIN_ROOM);
+    let over_id = id.with("over");
+    let over = ctx.data(|d| d.get_temp::<bool>(over_id)).unwrap_or(false);
+    let fill = theme::fade(frame.fill, theme::ease_out(x));
     // The scrim comes in by itself; the box (drawn on it, in the same layer)
     // comes into focus.
     let modal = egui::Modal::new(id).backdrop_color(theme::fade(p.scrim, theme::ease_out(x))).frame(egui::Frame::NONE).area(egui::Modal::default_area(id).fade_in(false));
-    modal.show(ctx, |ui| {
+    let shown = modal.show(ctx, |ui| {
         focus_in(ui, x, frame, |ui| {
             ui.set_width(width);
-            add(ui)
+            // Taller than the room last frame: it scrolls.
+            let (r, tall) = if over { dialog_scroll(ui, id.with("scroll"), room, opened, fill, add) } else { dialog_fitted(ui, id.with("fitted"), room, add) };
+            // Grown past the room, or back within it: laid out again, unseen.
+            if (tall > room + 0.5) != over {
+                ctx.data_mut(|d| d.insert_temp(over_id, !over));
+                ctx.request_discard("a dialog outgrew the window, or fits it again");
+            }
+            r
         })
-    })
+    });
+    // Placed by the size it had last frame: a new size is laid out again
+    // before it's seen, so a box that grew never reaches off the window.
+    keep_centred(ctx, id, shown.response.rect.size());
+    shown
+}
+
+/// What's in a dialog that fit the room last frame, laid out as egui lays
+/// out a dialog (in the size its box had last frame); and how tall it came
+/// to. It takes up `room` at most: grown taller, it's laid out again to
+/// scroll, and placed by this size.
+fn dialog_fitted<R>(ui: &mut egui::Ui, id: egui::Id, room: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> (R, f32) {
+    let at = ui.available_rect_before_wrap();
+    let mut inside = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(at));
+    let r = add(&mut inside);
+    let used = inside.min_rect();
+    ui.advance_cursor_after_rect(Rect::from_min_size(at.min, vec2(used.width(), used.height().min(room))));
+    (r, used.height())
+}
+
+/// What's in a dialog too tall for the room, scrolling in it, its bar in
+/// the box's right margin; and how tall it came to. Laid out in a room of
+/// its own, as tall as `room`: egui lays a dialog out in the size it had
+/// the frame before, so what scrolled in one grew only a little more each
+/// frame. The edge fades into `fill`, the box's colour, while there's more.
+fn dialog_scroll<R>(ui: &mut egui::Ui, id: egui::Id, room: f32, opened: bool, fill: Color32, add: impl FnOnce(&mut egui::Ui) -> R) -> (R, f32) {
+    let width = ui.available_width();
+    let at = ui.available_rect_before_wrap().min;
+    // (The fades are drawn in the fill of the frame they're in: the box
+    // isn't one, focus_in draws it.)
+    let stack = egui::UiStackInfo::new(egui::UiKind::Frame).with_frame(egui::Frame::new().fill(fill));
+    let mut part = ui.new_child(egui::UiBuilder::new().id_salt(id).ui_stack_info(stack).max_rect(Rect::from_min_size(at, vec2(width + DIALOG_GUTTER, room))));
+    // The pages' slim bar, shown while there's more (theirs shows when
+    // they're pointed at).
+    part.spacing_mut().scroll = egui::style::ScrollStyle { bar_outer_margin: 6.0, bar_inner_margin: 0.0, bar_width: 6.0, floating_allocated_width: 0.0, dormant_handle_opacity: 0.5, ..egui::style::ScrollStyle::floating() };
+    let mut scroll = egui::ScrollArea::vertical().id_salt(id).max_height(room).auto_shrink([false, true]);
+    if opened {
+        scroll = scroll.vertical_scroll_offset(0.0);
+    }
+    let out = scroll.show(&mut part, |ui| {
+        ui.set_max_width(width);
+        let top = ui.available_rect_before_wrap().top();
+        let r = add(ui);
+        (r, ui.min_rect().bottom() - top)
+    });
+    // As tall as it came to (the output's own rect is the room it was offered).
+    ui.advance_cursor_after_rect(Rect::from_min_size(at, vec2(width, part.min_rect().height())));
+    out.inner
 }
 
 /// A dialog's title.
@@ -3074,6 +3185,46 @@ mod tests {
         assert_eq!(height(false, 3), fits, "back to what's in it");
     }
 
+    /// A dialog taller than the window stays inside it and scrolls as a
+    /// whole, its button last, out of sight until it's scrolled to. It fills
+    /// the room the first frame it's seen (what scrolled in one grew 50
+    /// points a frame), and gives it back.
+    #[test]
+    fn a_dialog_fits_the_window() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1040.0, 500.0));
+        let show = |frame: u32, list: f32| {
+            let raw = egui::RawInput { screen_rect: Some(screen), max_texture_side: Some(8192), time: Some(f64::from(frame)), ..Default::default() };
+            let mut yes = Rect::NOTHING;
+            let mut out = ctx.run_ui(raw, |ui| {
+                let ctx = ui.ctx().clone();
+                let _ = dialog(&ctx, "fits", 440.0, |ui| {
+                    dialog_title(ui, "A dialog");
+                    ui.add_space(list);
+                    dialog_buttons(ui, |ui| yes = ui.add(button("Yes", true)).rect);
+                });
+            });
+            out.textures_delta.clear();
+            (ctx.memory(|m| m.area_rect(egui::Id::new("fits"))).unwrap_or(Rect::NOTHING), yes)
+        };
+        for frame in 0..3 {
+            show(frame, 100.0);
+        }
+        let (small, yes) = show(3, 100.0);
+        assert!(small.height() < 300.0 && small.contains_rect(yes), "{yes:?} in {small:?}");
+        let (tall, yes) = show(4, 1500.0);
+        assert!(tall.top() >= DIALOG_EDGE - 1.0 && tall.bottom() <= screen.bottom() - DIALOG_EDGE + 1.0, "{tall:?}");
+        assert!(tall.height() > screen.height() - 2.0 * DIALOG_EDGE - 4.0, "{tall:?}");
+        assert!(yes.top() > tall.bottom(), "the button's scrolled to: {yes:?} past {tall:?}");
+        assert_eq!(show(5, 1500.0).0, tall, "and stays put");
+        // Short again: back to its height, its button in it.
+        show(6, 100.0);
+        let (again, yes) = show(7, 100.0);
+        assert_eq!(again.height(), small.height());
+        assert!(again.contains_rect(yes), "{yes:?} in {again:?}");
+    }
+
     /// A volume is read however it's typed: either minus sign, a comma for
     /// the point, with or without "dB"; silence as −∞ or -inf.
     #[test]
@@ -3435,7 +3586,12 @@ mod tests {
         let k = |v: &[&str]| key_text(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         if cfg!(target_os = "macos") {
             assert_eq!(k(&["Option", "F10"]), format!("{}F10", icon::OPTION));
+        } else {
+            assert_eq!(k(&["Ctrl", "Shift", "S"]), format!("Ctrl {}S", icon::ARROW_FAT_UP));
         }
+        // One space between words, everywhere.
+        assert_eq!(k(&["Alt", "F10"]), "Alt F10");
+        assert_eq!(k(&["Ctrl", "Alt", "F10"]), "Ctrl Alt F10");
         assert_eq!(k(&["F8"]), "F8");
     }
     /// A menu with a heading shows all of its rows. egui sizes a menu by its

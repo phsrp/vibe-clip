@@ -24,6 +24,49 @@ impl Encoder {
     }
 }
 
+impl From<Encoder> for capture::EncoderMode {
+    fn from(e: Encoder) -> Self {
+        match e {
+            Encoder::Auto => capture::EncoderMode::Auto,
+            // As before AV1: the graphics card's encoder, and the CPU's if
+            // none works (a card still busy, a driver missing), rather than
+            // no recording at all.
+            Encoder::Hardware => capture::EncoderMode::Auto,
+            Encoder::Software => capture::EncoderMode::Software,
+        }
+    }
+}
+
+/// Which video codec recordings and replay clips use. Live streaming always uses H.264.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VideoCodec {
+    /// Plays everywhere. The default.
+    #[default]
+    #[serde(alias = "h264")]
+    H264,
+    /// Smaller files at the same visual quality; newer hardware/players.
+    #[serde(alias = "av1")]
+    Av1,
+}
+
+impl VideoCodec {
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Av1 => "AV1 (smaller, newer)",
+        }
+    }
+}
+
+impl From<VideoCodec> for capture::VideoCodec {
+    fn from(c: VideoCodec) -> Self {
+        match c {
+            VideoCodec::H264 => capture::VideoCodec::H264,
+            VideoCodec::Av1 => capture::VideoCodec::Av1,
+        }
+    }
+}
+
 /// A place to stream to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum StreamService {
@@ -48,12 +91,11 @@ impl StreamService {
     }
 
     /// The address everyone streams to, for a service that has one (Kick's
-    /// is your own, from its dashboard). Over RTMPS where ffmpeg can.
-    pub fn server(self, rtmps: bool) -> Option<&'static str> {
+    /// is your own, from its dashboard). YouTube's over RTMPS.
+    pub fn server(self) -> Option<&'static str> {
         match self {
             StreamService::Twitch => Some("rtmp://live.twitch.tv/app"),
-            StreamService::YouTube if rtmps => Some("rtmps://a.rtmps.youtube.com:443/live2"),
-            StreamService::YouTube => Some("rtmp://a.rtmp.youtube.com/live2"),
+            StreamService::YouTube => Some("rtmps://a.rtmps.youtube.com:443/live2"),
             StreamService::Kick | StreamService::Custom => None,
         }
     }
@@ -139,17 +181,17 @@ impl StreamDestination {
     }
 
     /// Its server: the service's own, or the one given.
-    pub fn server(&self, rtmps: bool) -> String {
-        self.service.server(rtmps).map_or_else(|| self.server.trim().to_owned(), str::to_owned)
+    pub fn server(&self) -> String {
+        self.service.server().map_or_else(|| self.server.trim().to_owned(), str::to_owned)
     }
 
     /// What's missing before it can be streamed to, if anything.
     pub fn missing(&self) -> Option<&'static str> {
-        let server = self.server(false);
-        if self.service.server(false).is_none() && server.is_empty() {
+        let server = self.server();
+        if self.service.server().is_none() && server.is_empty() {
             return Some("its server");
         }
-        if self.service.server(false).is_none() && !(server.starts_with("rtmp://") || server.starts_with("rtmps://")) {
+        if self.service.server().is_none() && !(server.starts_with("rtmp://") || server.starts_with("rtmps://")) {
             return Some("a server starting rtmp:// or rtmps://");
         }
         // Another server's key may be in its address already.
@@ -160,12 +202,12 @@ impl StreamDestination {
     }
 
     /// Where the capture sends it, when it's set up.
-    pub fn destination(&self, rtmps: bool) -> Option<capture::stream::Destination> {
+    pub fn destination(&self) -> Option<capture::stream::Destination> {
         if self.missing().is_some() {
             return None;
         }
         let key = self.key.trim().to_owned();
-        Some(capture::stream::Destination { name: self.name(), url: capture::stream::join(&self.server(rtmps), &key), secret: key, quality: self.quality() })
+        Some(capture::stream::Destination { name: self.name(), url: capture::stream::join(&self.server(), &key), secret: key, quality: self.quality() })
     }
 }
 
@@ -380,11 +422,16 @@ pub struct ScreenCfg {
     pub turns: u8,
     pub flip_h: bool,
     pub flip_v: bool,
+    /// Games Windows' own capture can't record properly (exclusive
+    /// fullscreen, a lost cursor) are recorded through game capture, OBS's
+    /// hook (see `capture::GameHook`). Off: the display (or the window) as
+    /// Windows shows it, overlays drawn by other apps included. Windows only.
+    pub game_capture: bool,
 }
 
 impl Default for ScreenCfg {
     fn default() -> Self {
-        Self { enabled: true, in_front: false, placed: None, turns: 0, flip_h: false, flip_v: false }
+        Self { enabled: true, in_front: false, placed: None, turns: 0, flip_h: false, flip_v: false, game_capture: true }
     }
 }
 
@@ -451,8 +498,24 @@ pub enum Visual {
     /// Another display, all of it (`capture::Device::id`; `name` while it
     /// isn't connected).
     Display { id: String, name: String },
-    /// One app's main window, by executable.
-    Window { app: String, name: String },
+    /// One app's main window, by executable. With `sound`, the app's sound
+    /// is in the clip too: an app source in the sound's list (see
+    /// `RecordSettings::sync_window_sounds`). Off in layers from before it
+    /// could be, so nothing changes under them; on in new ones. With
+    /// `game_capture`, a game in it that Windows' own capture can't record
+    /// properly is recorded through game capture, as the screen's is (see
+    /// `ScreenCfg::game_capture`): on, in layers from before it could be too
+    /// (it changes only what Windows' capture records frozen or without a
+    /// cursor), unless game capture was off in Settings then (see
+    /// `RecordSettings::upgrade_game_capture`). Windows only.
+    Window {
+        app: String,
+        name: String,
+        #[serde(default)]
+        sound: bool,
+        #[serde(default = "yes")]
+        game_capture: bool,
+    },
     /// An image file (its transparency kept).
     Image { path: PathBuf },
     /// All of its box one colour (R, G, B, A).
@@ -1082,16 +1145,6 @@ pub struct CaptureApp {
     pub name: String,
 }
 
-/// A game with anti-cheat that game capture may be used on anyway (the user
-/// accepted the risk), by executable.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AllowedGame {
-    pub id: String,
-    pub name: String,
-    /// The anti-cheat it was found to use, to show.
-    pub anticheat: String,
-}
-
 /// Where an audio source's sound comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1173,6 +1226,11 @@ pub struct AudioSourceCfg {
     /// Also on its own track, to rebalance in the editor.
     #[serde(default = "yes")]
     pub own_track: bool,
+    /// An app source put in for window layer `key`'s sound (see
+    /// `RecordSettings::sync_window_sounds`): it follows the layer, and goes
+    /// when no layer wants it. `None` for one added by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u64>,
     #[serde(default)]
     pub volume_db: f32,
     #[serde(default)]
@@ -1345,6 +1403,7 @@ impl AudioSourceCfg {
             enabled: true,
             in_mix: true,
             own_track: true,
+            window: None,
             volume_db: 0.0,
             muted: false,
             noise_reduction: NoiseReduction::Off,
@@ -1353,6 +1412,14 @@ impl AudioSourceCfg {
             tracks: Vec::new(),
         }
     }
+}
+
+/// Whether two app ids (`SourceKind::App`'s, a window layer's) are the same
+/// app. Without regard to case, as capture finds them: an executable on
+/// Windows (`Game.exe` is `game.exe`), a program's file name on Linux. On
+/// macOS both come from the same bundle id, so case never differs there.
+pub fn same_app(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 /// A short random-ish id for a new source.
@@ -1634,9 +1701,18 @@ pub struct RecordSettings {
     pub replay_seconds: u32,
     /// Start the replay buffer as soon as the app opens, so you never miss a moment.
     pub auto_start_buffer: bool,
+    /// A new install still has to start with the computer
+    /// ([`crate::autostart::new_install`]): set on the first launch with no
+    /// settings saved (see [`RecordSettings::load`]), kept while the copy
+    /// opened isn't the installed app. Off in settings from before, which
+    /// keep the start-up entry they had.
+    pub autostart_pending: bool,
     /// Record a game on the games and apps list the whole time it's open
     /// (see `sessions.rs`).
     pub record_sessions: bool,
+    /// Stop clipping while Steam's own Game Recording records a game, and
+    /// start it again after (see `steam_recording.rs`).
+    pub pause_for_steam: bool,
     /// Download new versions in the background and install them on quit.
     pub auto_update: bool,
     /// Show what you're clipping on your Discord profile (Rich Presence).
@@ -1645,6 +1721,8 @@ pub struct RecordSettings {
     pub stream: StreamCfg,
 
     // --- Advanced (collapsible; sane defaults) ---
+    #[serde(alias = "video_codec")]
+    pub codec: VideoCodec,
     pub encoder: Encoder,
     pub container: Container,
     pub rate_control: RateControl,
@@ -1662,6 +1740,10 @@ pub struct RecordSettings {
     /// Closing the window keeps Vibe Clip running in the tray (where
     /// there is one) instead of quitting.
     pub close_to_tray: bool,
+    /// Started with the computer, it waits in the tray (where there is
+    /// one) instead of opening its window. Read at launch (see `main`):
+    /// the startup entry is the same either way (`autostart`).
+    pub start_in_tray: bool,
     /// The first close asked which (then it just does it).
     pub close_asked: bool,
     /// The notice that Vibe Clip is a fork of HasteClip (with Kaillr's
@@ -1674,6 +1756,12 @@ pub struct RecordSettings {
     /// Deleting a clip removes it for good instead of moving it to the
     /// Recycle Bin / Trash (then it asks first).
     pub delete_permanently: bool,
+    /// With a plan: clips go up to cloud storage by themselves, and an edited
+    /// one again as its new version.
+    pub cloud_backup: bool,
+    /// With a plan: clips not opened (nor saved) in this many days go to the
+    /// cloud only, freeing their room here. `None`: every clip stays.
+    pub keep_local_days: Option<u32>,
     /// Name clips after what happened in the game ("3 kills on Mirage"), for
     /// games that report it (CS2, Dota 2, League of Legends, osu!).
     pub game_details: bool,
@@ -1692,14 +1780,12 @@ pub struct RecordSettings {
     pub not_games: Vec<String>,
     /// Keep the clip's mix from clipping when sources add up too loud.
     pub limiter: bool,
-    /// Record games Windows' own capture can't see properly (exclusive
-    /// fullscreen, a lost cursor) through the game capture hook, where it's
-    /// safe: never on games with anti-cheat unless allowed below (see
-    /// `capture::GameHook`). Recording the screen or games and
-    /// apps alike.
-    pub game_capture: bool,
-    /// Games with anti-cheat game capture may be used on anyway.
-    pub game_capture_allowed: Vec<AllowedGame>,
+    /// Game capture as Settings had it, for every preset's screen, before it
+    /// was the screen's own (`ScreenCfg::game_capture`): read only, moved
+    /// there on load. (Its list of games with anti-cheat it could be used on
+    /// went: it's used on them like any other game now.)
+    #[serde(skip_serializing)]
+    game_capture: Option<bool>,
     /// How a whole display is captured (Windows).
     pub screen_capture: ScreenCapture,
 
@@ -1727,6 +1813,9 @@ pub struct RecordSettings {
     pub player_muted: bool,
     /// The library's order.
     pub library_sort: LibrarySort,
+    /// Asking for a star on GitHub: what's counted, and whether it was
+    /// answered (see `star.rs`).
+    pub star: crate::star::Ask,
     /// Pre-sources audio list; migrated into `audio_sources` on load.
     #[serde(skip_serializing)]
     audio_tracks: Option<Vec<LegacyAudioTrack>>,
@@ -1766,12 +1855,15 @@ impl Default for RecordSettings {
 
             replay_seconds: 60,
             auto_start_buffer: true,
+            autostart_pending: false,
             record_sessions: false,
+            pause_for_steam: false,
             auto_update: true,
             // On to begin with: friends see what you clip, and where to get
             // Vibe Clip. Settings saved before keep theirs (off).
             discord_presence: true,
             stream: StreamCfg::default(),
+            codec: VideoCodec::H264,
             encoder: Encoder::Auto,
             container: Container::Mp4,
             rate_control: RateControl::Cbr,
@@ -1780,10 +1872,13 @@ impl Default for RecordSettings {
             game_folders: Default::default(),
             game_details: true,
             delete_permanently: false,
+            cloud_backup: true,
+            keep_local_days: None,
             library_sort: LibrarySort::Newest,
             theme: Theme::System,
             color_theme: ColorTheme::Default,
             close_to_tray: true,
+            start_in_tray: true,
             close_asked: false,
             fork_notice_shown: false,
             setup_shown: 0,
@@ -1794,8 +1889,7 @@ impl Default for RecordSettings {
             detected_games: Default::default(),
             not_games: Vec::new(),
             limiter: true,
-            game_capture: true,
-            game_capture_allowed: Vec::new(),
+            game_capture: None,
             screen_capture: ScreenCapture::Auto,
             screenshot_format: ScreenshotFormat::Png,
             copy_screenshots: true,
@@ -1805,6 +1899,7 @@ impl Default for RecordSettings {
             editor_snap: false,
             player_volume: 1.0,
             player_muted: false,
+            star: Default::default(),
             audio_tracks: None,
         }
     }
@@ -1842,25 +1937,52 @@ pub struct CustomSound {
 /// pressed by accident, Start or stop clipping turns clipping off without a
 /// word (the clip you wanted isn't there), recording fills the disk, and
 /// any key taken is one a game or another app may want.
+///
+/// Save clip can have more than one shortcut, each saving its own length
+/// (the last 30 seconds, the last 2 minutes) from the same clipping: the
+/// first is `save_clip`, the rest `more_clips`. A length clipping doesn't
+/// keep saves all it keeps (Settings says so beside it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Shortcuts {
     pub save_clip: String,
+    /// How far back Save clip's shortcut reaches, in seconds; `None`, all
+    /// that clipping keeps (Clip length), as before there were lengths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_clip_secs: Option<u32>,
     pub toggle_buffer: String,
     pub toggle_record: String,
     pub screenshot: String,
+    /// More Save clip shortcuts, each with a length of its own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub more_clips: Vec<ClipShortcut>,
 }
 
 impl Default for Shortcuts {
     fn default() -> Self {
-        Self { save_clip: "alt+F10".into(), toggle_buffer: String::new(), toggle_record: String::new(), screenshot: String::new() }
+        Self { save_clip: "alt+F10".into(), save_clip_secs: None, toggle_buffer: String::new(), toggle_record: String::new(), screenshot: String::new(), more_clips: Vec::new() }
     }
 }
+
+/// Another Save clip shortcut: its keys (empty = off) and how far back it
+/// reaches (`None`: all that clipping keeps).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipShortcut {
+    pub keys: String,
+    pub secs: Option<u32>,
+}
+
+/// The most Save clip shortcuts there can be besides the first.
+pub const MAX_MORE_CLIPS: usize = 8;
 
 /// One of the actions a global shortcut can trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutAction {
     SaveClip,
+    /// One of the more Save clip shortcuts (`Shortcuts::more_clips`), by
+    /// its place there.
+    MoreClip(u8),
     ToggleBuffer,
     ToggleRecord,
     Screenshot,
@@ -1871,7 +1993,7 @@ impl ShortcutAction {
 
     pub fn label(self) -> &'static str {
         match self {
-            ShortcutAction::SaveClip => "Save clip",
+            ShortcutAction::SaveClip | ShortcutAction::MoreClip(_) => "Save clip",
             ShortcutAction::ToggleBuffer => "Start or stop clipping",
             ShortcutAction::ToggleRecord => "Start or stop recording",
             ShortcutAction::Screenshot => "Take a screenshot",
@@ -1888,6 +2010,7 @@ impl Shortcuts {
     pub fn get(&self, a: ShortcutAction) -> &str {
         match a {
             ShortcutAction::SaveClip => &self.save_clip,
+            ShortcutAction::MoreClip(i) => self.more_clips.get(usize::from(i)).map_or("", |c| c.keys.as_str()),
             ShortcutAction::ToggleBuffer => &self.toggle_buffer,
             ShortcutAction::ToggleRecord => &self.toggle_record,
             ShortcutAction::Screenshot => &self.screenshot,
@@ -1897,10 +2020,61 @@ impl Shortcuts {
     pub fn set(&mut self, a: ShortcutAction, value: String) {
         match a {
             ShortcutAction::SaveClip => self.save_clip = value,
+            ShortcutAction::MoreClip(i) => {
+                if let Some(c) = self.more_clips.get_mut(usize::from(i)) {
+                    c.keys = value;
+                }
+            }
             ShortcutAction::ToggleBuffer => self.toggle_buffer = value,
             ShortcutAction::ToggleRecord => self.toggle_record = value,
             ShortcutAction::Screenshot => self.screenshot = value,
         }
+    }
+
+    /// How far back a Save clip shortcut reaches, in seconds: `None` for all
+    /// that clipping keeps (and for the shortcuts that don't save a clip).
+    pub fn clip_secs(&self, a: ShortcutAction) -> Option<u32> {
+        match a {
+            ShortcutAction::SaveClip => self.save_clip_secs,
+            ShortcutAction::MoreClip(i) => self.more_clips.get(usize::from(i)).and_then(|c| c.secs),
+            _ => None,
+        }
+        .filter(|s| *s > 0)
+    }
+
+    pub fn set_clip_secs(&mut self, a: ShortcutAction, secs: Option<u32>) {
+        match a {
+            ShortcutAction::SaveClip => self.save_clip_secs = secs,
+            ShortcutAction::MoreClip(i) => {
+                if let Some(c) = self.more_clips.get_mut(usize::from(i)) {
+                    c.secs = secs;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every shortcut there is, in Settings' order: the Save clip ones
+    /// together, first.
+    pub fn actions(&self) -> Vec<ShortcutAction> {
+        let more = (0..self.more_clips.len().min(MAX_MORE_CLIPS)).map(|i| ShortcutAction::MoreClip(i as u8));
+        let mut all = vec![ShortcutAction::SaveClip];
+        all.extend(more);
+        all.extend(ShortcutAction::ALL.into_iter().filter(|a| *a != ShortcutAction::SaveClip));
+        all
+    }
+
+    /// The Save clip shortcut that saves all that clipping keeps, as the
+    /// Save clip button does, to show beside it: the first one with keys.
+    pub fn whole_clip(&self) -> Option<ShortcutAction> {
+        self.actions().into_iter().find(|a| a.saves_clip() && self.clip_secs(*a).is_none() && !self.get(*a).is_empty())
+    }
+}
+
+impl ShortcutAction {
+    /// Whether it saves a clip (one of the Save clip shortcuts).
+    pub fn saves_clip(self) -> bool {
+        matches!(self, ShortcutAction::SaveClip | ShortcutAction::MoreClip(_))
     }
 }
 
@@ -1961,6 +2135,24 @@ impl RecordSettings {
         // to one with it shows it at once).
         let hidden = !s.enabled || !self.layer_order().contains(&LayerKey::Screen);
         capture::ScreenPlacement { rect, framing, in_front: self.screen_in_front(), hidden, crop, turns: s.turns % 4, flip_h: s.flip_h, flip_v: s.flip_v }
+    }
+
+    /// The Display source drawn from the recording's own capture, instead
+    /// of a capture of its own, while the screen doesn't show in the scene
+    /// shown (taken out of it, or turned off): the one furthest back that
+    /// shows `display`, the display that capture records. It then has all
+    /// the screen has (frame blending, frame timing, the game capture
+    /// hook), which a capture of its own doesn't (issue #64). None while
+    /// the screen shows: it's drawn there.
+    pub fn recorded_visual(&self, display: &str) -> Option<u64> {
+        let order = self.layer_order();
+        if self.screen.enabled && order.contains(&LayerKey::Screen) {
+            return None;
+        }
+        order.iter().rev().find_map(|l| match l {
+            LayerKey::Visual(key) => self.visual(*key).filter(|d| d.enabled && matches!(&d.visual, Visual::Display { id, .. } if id == display)).map(|d| d.key),
+            _ => None,
+        })
     }
 
     pub fn blend_samples(&self) -> u32 {
@@ -2052,11 +2244,24 @@ fn load_path() -> Option<PathBuf> {
     std::env::var_os("VIBECLIP_SETTINGS").map(PathBuf::from).or_else(settings_path)
 }
 
+/// Vibe Clip's first launch here: no settings saved where they would be,
+/// and no clips folder where clips go (`clips`: with no settings, the
+/// default one). Older versions saved settings only once one was changed,
+/// but made that folder as soon as clipping started, so one that kept every
+/// setting as it was isn't taken for a new install.
+fn new_install(settings: Option<&std::path::Path>, clips: &std::path::Path) -> bool {
+    settings.is_some_and(|p| !p.exists()) && !clips.exists()
+}
+
 impl RecordSettings {
     /// Last saved settings, or defaults on first run / unreadable file.
     pub fn load() -> Self {
-        let saved = load_path().and_then(|p| std::fs::read(p).ok());
+        let path = load_path();
+        let saved = path.as_ref().and_then(|p| std::fs::read(p).ok());
         let mut s = Self::from_saved(saved.as_deref());
+        if new_install(path.as_deref(), &s.output_dir) {
+            s.autostart_pending = true;
+        }
         // The first start after Vibe Clip 1 (the Electron app): its clips
         // folder, so the library is the one you had.
         if saved.is_none()
@@ -2076,6 +2281,7 @@ impl RecordSettings {
         s.upgrade_scenes();
         s.upgrade_save_sound();
         s.upgrade_noise_reduction();
+        s.upgrade_game_capture();
         s.clean_app_names();
         if let Some(old) = s.audio_tracks.take() {
             s.audio_sources = migrate(&old);
@@ -2083,6 +2289,26 @@ impl RecordSettings {
             Self::save_json(&s.to_json());
         }
         s
+    }
+
+    /// Game capture turned off in Settings, from before it was the screen's
+    /// own, stays off: on the screen of every preset, and on their Window
+    /// sources (which didn't have it then).
+    fn upgrade_game_capture(&mut self) {
+        if self.game_capture.take() == Some(false) {
+            let off = |screen: &mut ScreenCfg, visuals: &mut [VisualCfg]| {
+                screen.game_capture = false;
+                for v in visuals {
+                    if let Visual::Window { game_capture, .. } = &mut v.visual {
+                        *game_capture = false;
+                    }
+                }
+            };
+            off(&mut self.screen, &mut self.visuals);
+            for s in self.presets.iter_mut().filter_map(|p| p.setup.as_deref_mut()) {
+                off(&mut s.screen, &mut s.visuals);
+            }
+        }
     }
 
     /// A single chosen app (from before several could be) becomes a list of one.
@@ -2766,6 +2992,90 @@ impl RecordSettings {
         }
     }
 
+    /// Each window layer whose sound is on (and whose app's sound can be
+    /// recorded, as `can_hear` says) has its app in the sound's list, as
+    /// an app source (its volume, mute, track there). One already there,
+    /// added by hand or for another layer, is used: an app is never in the
+    /// list twice. Otherwise one is put in for the layer (`window`), named
+    /// as the layer is; it follows the layer to another app, and goes with
+    /// the layer, or its sound turned off, unless another layer showing the
+    /// same app wants it (it's that one's then). One added by hand is never
+    /// taken out or renamed here.
+    pub fn sync_window_sounds(&mut self, can_hear: impl Fn(&str) -> bool) {
+        // Each layer that wants its app's sound: its key, app, the app's
+        // name, and what the source is called (as the layer is).
+        let wanted: Vec<(u64, String, String, String)> = self
+            .visuals
+            .iter()
+            .filter_map(|v| match &v.visual {
+                Visual::Window { app, name, sound: true, .. } if can_hear(app) => Some((v.key, app.clone(), name.clone(), v.title.clone().unwrap_or_else(|| name.clone()))),
+                _ => None,
+            })
+            .collect();
+        let app_of = |s: &AudioSourceCfg| match &s.kind {
+            SourceKind::App { bundle_id, .. } => Some(bundle_id.clone()),
+            _ => None,
+        };
+        // Those put in for a layer: with it, on its app now; else another
+        // layer's showing that app with none of its own yet; else gone.
+        let mut taken: Vec<u64> = self.audio_sources.iter().filter_map(|s| s.window).filter(|k| wanted.iter().any(|w| w.0 == *k)).collect();
+        let mut gone: Vec<String> = Vec::new();
+        for s in &mut self.audio_sources {
+            let Some(key) = s.window else { continue };
+            let layer = wanted.iter().find(|w| w.0 == key).or_else(|| {
+                let app = app_of(s)?;
+                let other = wanted.iter().find(|w| same_app(&w.1, &app) && !taken.contains(&w.0))?;
+                taken.push(other.0);
+                Some(other)
+            });
+            let Some((key, app, app_name, name)) = layer else {
+                gone.push(s.id.clone());
+                continue;
+            };
+            s.window = Some(*key);
+            if !matches!(&s.kind, SourceKind::App { bundle_id, app_name: n } if bundle_id == app && n == app_name) {
+                s.kind = SourceKind::App { bundle_id: app.clone(), app_name: app_name.clone() };
+            }
+            if s.name != *name {
+                s.name = name.clone();
+            }
+        }
+        // One switched to an app that's there already (by hand, or for
+        // another layer): that one's used, this one goes.
+        let mut seen: Vec<String> = self.audio_sources.iter().filter(|s| s.window.is_none()).filter_map(app_of).collect();
+        self.audio_sources.retain(|s| {
+            if gone.contains(&s.id) {
+                return false;
+            }
+            let Some(app) = s.window.and(app_of(s)) else { return true };
+            if seen.iter().any(|a| same_app(a, &app)) {
+                return false;
+            }
+            seen.push(app);
+            true
+        });
+        for (key, app, app_name, name) in wanted {
+            if self.audio_sources.iter().any(|s| app_of(s).is_some_and(|a| same_app(&a, &app))) {
+                continue;
+            }
+            let mut s = AudioSourceCfg::new(&name, SourceKind::App { bundle_id: app, app_name });
+            s.window = Some(key);
+            self.audio_sources.push(s);
+        }
+    }
+
+    /// The user took app `app`'s source out of the sound's list: every
+    /// window layer showing it, its sound off (else it'd be put back).
+    pub fn window_sounds_off(&mut self, app: &str) {
+        for v in &mut self.visuals {
+            if let Visual::Window { app: a, sound, .. } = &mut v.visual
+                && same_app(a, app)
+            {
+                *sound = false;
+            }
+        }
+    }
+
     /// Whether `layer` is locked in the scene shown.
     pub fn is_locked(&self, layer: LayerKey) -> bool {
         self.locked.contains(&layer)
@@ -2933,6 +3243,8 @@ impl RecordSettings {
             }
         }
         for a in &mut s.audio_sources {
+            // A window layer's app's goes with its copy.
+            a.window = a.window.map(new_key);
             // A video's sound goes with its copy (its volume kept).
             a.id = match &mut a.kind {
                 SourceKind::Video { key } => {
@@ -3058,9 +3370,6 @@ impl RecordSettings {
             if let Some(s) = p.setup.as_deref_mut() {
                 clean(&mut s.audio_sources, &mut s.capture, &mut s.idle_apps);
             }
-        }
-        for g in &mut self.game_capture_allowed {
-            cut(&mut g.name, g.id.trim_end_matches(".exe"));
         }
     }
 
@@ -3196,20 +3505,19 @@ mod stream_tests {
     fn destinations_need_what_they_need() {
         let twitch = |key: &str| StreamDestination { key: key.into(), ..StreamDestination::new(StreamService::Twitch) };
         assert_eq!(twitch("").missing(), Some("its stream key"));
-        let d = twitch(" live_123 ").destination(true).unwrap();
+        let d = twitch(" live_123 ").destination().unwrap();
         assert_eq!((d.name.as_str(), d.url.as_str(), d.secret.as_str()), ("Twitch", "rtmp://live.twitch.tv/app/live_123", "live_123"));
         let youtube = StreamDestination { key: "abcd-efgh".into(), ..StreamDestination::new(StreamService::YouTube) };
-        assert_eq!(youtube.destination(true).unwrap().url, "rtmps://a.rtmps.youtube.com:443/live2/abcd-efgh");
-        assert_eq!(youtube.destination(false).unwrap().url, "rtmp://a.rtmp.youtube.com/live2/abcd-efgh");
+        assert_eq!(youtube.destination().unwrap().url, "rtmps://a.rtmps.youtube.com:443/live2/abcd-efgh");
         let mut kick = StreamDestination { key: "sk_us".into(), ..StreamDestination::new(StreamService::Kick) };
         assert_eq!(kick.missing(), Some("its server"));
         kick.server = "rtmps://abc.global-contribute.live-video.net/app".into();
-        assert_eq!(kick.destination(true).unwrap().url, "rtmps://abc.global-contribute.live-video.net/app/sk_us");
+        assert_eq!(kick.destination().unwrap().url, "rtmps://abc.global-contribute.live-video.net/app/sk_us");
         let mut own = StreamDestination::new(StreamService::Custom);
         own.server = "srt://nope".into();
         assert!(own.missing().is_some(), "only RTMP and RTMPS");
         own.server = "rtmp://my.server/live/stream".into();
-        assert_eq!(own.destination(true).unwrap().url, "rtmp://my.server/live/stream");
+        assert_eq!(own.destination().unwrap().url, "rtmp://my.server/live/stream");
         assert_eq!(own.name(), "Another server");
         own.name = "Restream".into();
         assert_eq!(own.name(), "Restream");
@@ -3234,6 +3542,41 @@ mod screen_capture_tests {
         let s: RecordSettings = serde_json::from_str(r#"{"screen_capture": "duplication"}"#).unwrap();
         assert_eq!(capture::ScreenCapture::from(s.screen_capture), capture::ScreenCapture::Duplication);
         assert!(s.to_json().contains(r#""screen_capture": "duplication""#));
+    }
+}
+
+#[cfg(test)]
+mod new_install_tests {
+    use super::*;
+
+    /// A new install: nothing saved, and no clips folder. Settings saved
+    /// before, or a clips folder an older version made, aren't one.
+    #[test]
+    fn only_a_first_launch_is_a_new_install() {
+        let dir = std::env::temp_dir().join(format!("hc-new-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (settings, clips) = (dir.join("settings.json"), dir.join("vibe-clip"));
+        assert!(new_install(Some(&settings), &clips));
+        assert!(!new_install(None, &clips), "nowhere to keep settings, so no telling");
+        std::fs::create_dir_all(&clips).unwrap();
+        assert!(!new_install(Some(&settings), &clips), "clipped here before");
+        std::fs::remove_dir_all(&clips).unwrap();
+        std::fs::write(&settings, "{}").unwrap();
+        assert!(!new_install(Some(&settings), &clips), "settings saved before");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Settings from before leave the start-up entry as it was, as does a
+    /// reset; a new install still waiting for the installed app keeps
+    /// waiting until it's opened.
+    #[test]
+    fn only_a_new_install_waits_to_start_with_the_computer() {
+        let s: RecordSettings = serde_json::from_str(r#"{"fps": 60}"#).unwrap();
+        assert!(!s.autostart_pending);
+        assert!(!RecordSettings::default().autostart_pending);
+        let waiting = RecordSettings { autostart_pending: true, ..Default::default() };
+        assert!(RecordSettings::from_saved(Some(waiting.to_json().as_bytes())).autostart_pending);
     }
 }
 
@@ -3434,6 +3777,48 @@ mod shape_tests {
             let back = RecordSettings::from_json(json.to_string().as_bytes()).unwrap();
             assert_eq!((back.resolution, back.shape), (resolution, shape));
         }
+    }
+}
+
+#[cfg(test)]
+mod clip_shortcut_tests {
+    use super::*;
+
+    /// Settings from before lengths load as they were: one Save clip
+    /// shortcut, saving all that clipping keeps; and they're written back
+    /// the same, nothing added.
+    #[test]
+    fn older_shortcuts_load_unchanged() {
+        let s: RecordSettings = serde_json::from_str(r#"{"shortcuts":{"save_clip":"alt+F9","toggle_buffer":"","toggle_record":"","screenshot":""}}"#).unwrap();
+        assert_eq!(s.shortcuts.save_clip, "alt+F9");
+        assert_eq!(s.shortcuts.clip_secs(ShortcutAction::SaveClip), None);
+        assert!(s.shortcuts.more_clips.is_empty());
+        assert_eq!(s.shortcuts.actions(), ShortcutAction::ALL.to_vec());
+        let json: serde_json::Value = serde_json::from_str(&s.to_json()).unwrap();
+        let mut keys: Vec<&String> = json["shortcuts"].as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["save_clip", "screenshot", "toggle_buffer", "toggle_record"]);
+    }
+
+    /// More Save clip shortcuts, each with its length, round-trip; the
+    /// one shown beside the Save clip button is the first that saves all.
+    #[test]
+    fn more_clip_shortcuts_round_trip() {
+        let mut s = RecordSettings::default();
+        s.shortcuts.save_clip_secs = Some(30);
+        s.shortcuts.more_clips.push(ClipShortcut { keys: "alt+F11".into(), secs: Some(1800) });
+        s.shortcuts.more_clips.push(ClipShortcut { keys: "alt+F12".into(), secs: None });
+        let back: RecordSettings = serde_json::from_str(&s.to_json()).unwrap();
+        assert_eq!(back.shortcuts, s.shortcuts);
+        let a = back.shortcuts.actions();
+        assert_eq!(a[..3], [ShortcutAction::SaveClip, ShortcutAction::MoreClip(0), ShortcutAction::MoreClip(1)]);
+        assert_eq!(back.shortcuts.get(ShortcutAction::MoreClip(0)), "alt+F11");
+        assert_eq!(back.shortcuts.clip_secs(ShortcutAction::SaveClip), Some(30));
+        assert_eq!(back.shortcuts.clip_secs(ShortcutAction::MoreClip(0)), Some(1800));
+        assert_eq!(back.shortcuts.whole_clip(), Some(ShortcutAction::MoreClip(1)));
+        // One that's gone (removed while its press was on its way) is off.
+        assert_eq!(back.shortcuts.get(ShortcutAction::MoreClip(5)), "");
+        assert_eq!(back.shortcuts.clip_secs(ShortcutAction::MoreClip(5)), None);
     }
 }
 
@@ -3665,6 +4050,14 @@ mod tests {
         assert!(s.webcam.unwrap().enabled);
     }
 
+    /// Settings saved before there was a choice start in the tray, as
+    /// starting with the computer always did; a choice saved is kept.
+    #[test]
+    fn older_settings_start_in_the_tray() {
+        assert!(RecordSettings::from_saved(Some(br#"{"fps": 60}"#)).start_in_tray);
+        assert!(!RecordSettings::from_saved(Some(br#"{"fps": 60, "start_in_tray": false}"#)).start_in_tray);
+    }
+
     /// The one webcam of older settings becomes the first of the list, in
     /// front of the screen or behind it as it was; saved, older versions
     /// read their one webcam and which is in front back.
@@ -3739,8 +4132,7 @@ mod tests {
                 {"id": "c", "name": "Microphone", "kind": {"type": "microphone", "device": "default"}}
             ],
             "capture": {"type": "apps", "apps": [{"id": "Spotify.exe", "name": "Spotify\u00008\u0016\u0001FileV"}, {"id": "game.exe", "name": "Game"}]},
-            "idle_apps": {"type": "apps", "apps": [{"id": "Spotify.exe", "name": "Spotify \u0000"}]},
-            "game_capture_allowed": [{"id": "Spotify.exe", "name": "Spotify\u00008\u0016\u0001FileV", "anticheat": "Easy Anti-Cheat"}]
+            "idle_apps": {"type": "apps", "apps": [{"id": "Spotify.exe", "name": "Spotify \u0000"}]}
         }"#;
         let s = RecordSettings::from_saved(Some(saved.as_bytes()));
         let sources: Vec<_> = s
@@ -3755,7 +4147,6 @@ mod tests {
         let app = |id: &str, name: &str| CaptureApp { id: id.into(), name: name.into() };
         assert_eq!(s.capture, CaptureTarget::Apps { apps: vec![app("Spotify.exe", "Spotify"), app("game.exe", "Game")], away_screen: true });
         assert_eq!(s.idle_apps, Some(CaptureTarget::Apps { apps: vec![app("Spotify.exe", "Spotify")], away_screen: true }));
-        assert_eq!(s.game_capture_allowed[0].name, "Spotify");
         assert!(!s.to_json().contains("\\u0000"), "saved without them");
     }
 
@@ -3779,6 +4170,89 @@ mod tests {
         assert!(matches!(&kept.audio_sources[0].kind, SourceKind::App { app_name, .. } if app_name == "Spotify"));
         assert!(matches!(&kept.capture, CaptureTarget::Apps { apps, .. } if apps[0].name == "Spotify"));
         assert!(!s.to_json().contains("\\u0000"), "saved without them");
+    }
+
+    /// Game capture turned off in Settings, from before it was the Screen
+    /// source's own, stays off on the screen of every preset, and is saved
+    /// as theirs; its list of games with anti-cheat goes. On, or never
+    /// set, leaves them on.
+    #[test]
+    fn game_capture_off_in_settings_stays_off_in_every_preset() {
+        let saved = r#"{
+            "game_capture": false,
+            "game_capture_allowed": [{"id": "VALORANT-Win64-Shipping.exe", "name": "VALORANT", "anticheat": "Vanguard"}],
+            "presets": [
+                {"id": 1, "name": "Default"},
+                {"id": 2, "name": "Stream", "setup": {"screen": {"enabled": true}}}
+            ],
+            "active_preset": 1
+        }"#;
+        let s = RecordSettings::from_saved(Some(saved.as_bytes()));
+        assert!(!s.screen.game_capture);
+        let kept = |s: &RecordSettings| s.presets.iter().find(|p| p.id == 2).and_then(|p| p.setup.as_deref()).map(|p| p.screen.game_capture);
+        assert_eq!(kept(&s), Some(false), "the preset kept aside too");
+        let json = s.to_json();
+        let top: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(top.get("game_capture").is_none() && top.get("game_capture_allowed").is_none(), "Settings' own are gone");
+        let again = RecordSettings::from_saved(Some(json.as_bytes()));
+        assert!(!again.screen.game_capture);
+        assert_eq!(kept(&again), Some(false));
+
+        // One turned back on stays on: nothing of Settings' is left to turn it off.
+        let mut on = again;
+        on.screen.game_capture = true;
+        assert!(RecordSettings::from_saved(Some(on.to_json().as_bytes())).screen.game_capture);
+
+        for saved in [r#"{"game_capture": true}"#, "{}"] {
+            assert!(RecordSettings::from_saved(Some(saved.as_bytes())).screen.game_capture, "{saved}");
+        }
+    }
+
+    /// A Window source has game capture on: a new one, and one from before
+    /// it could have it (it changes only what Windows' capture records
+    /// frozen or without a cursor). Unless game capture was off in Settings
+    /// then: it stays off on Window sources too, in every preset. Turned
+    /// off, it's saved off.
+    #[test]
+    fn a_window_sources_game_capture() {
+        let game_capture = |s: &[VisualCfg]| s.iter().find_map(|v| if let Visual::Window { game_capture, .. } = v.visual { Some(game_capture) } else { None });
+        let old: Visual = serde_json::from_str(r#"{"type": "window", "app": "osu!.exe", "name": "osu!", "sound": true}"#).unwrap();
+        assert!(matches!(old, Visual::Window { game_capture: true, .. }), "one from before has it on");
+
+        let window = r#"{"key": 7, "type": "window", "app": "osu!.exe", "name": "osu!", "sound": true}"#;
+        let saved = |settings_wide: &str| {
+            format!(
+                r#"{{
+                    {settings_wide}
+                    "visuals": [{window}],
+                    "presets": [
+                        {{"id": 1, "name": "Default"}},
+                        {{"id": 2, "name": "Stream", "setup": {{"visuals": [{window}]}}}}
+                    ],
+                    "active_preset": 1
+                }}"#
+            )
+        };
+        let in_preset = |s: &RecordSettings| s.presets.iter().find(|p| p.id == 2).and_then(|p| p.setup.as_deref()).and_then(|p| game_capture(&p.visuals));
+        for settings_wide in ["", r#""game_capture": true,"#] {
+            let s = RecordSettings::from_saved(Some(saved(settings_wide).as_bytes()));
+            assert_eq!(game_capture(&s.visuals), Some(true), "{settings_wide}");
+            assert_eq!(in_preset(&s), Some(true), "{settings_wide}");
+        }
+        let s = RecordSettings::from_saved(Some(saved(r#""game_capture": false,"#).as_bytes()));
+        assert_eq!(game_capture(&s.visuals), Some(false), "off in Settings then: off on it too");
+        assert_eq!(in_preset(&s), Some(false), "and on the preset kept aside");
+        let again = RecordSettings::from_saved(Some(s.to_json().as_bytes()));
+        assert_eq!((game_capture(&again.visuals), in_preset(&again)), (Some(false), Some(false)), "saved off");
+
+        // Turned back on, it stays on.
+        let mut on = again;
+        for v in &mut on.visuals {
+            if let Visual::Window { game_capture, .. } = &mut v.visual {
+                *game_capture = true;
+            }
+        }
+        assert_eq!(game_capture(&RecordSettings::from_saved(Some(on.to_json().as_bytes())).visuals), Some(true));
     }
 }
 
@@ -4205,6 +4679,29 @@ mod scene_tests {
         assert!(!s.screen_placement().hidden);
     }
 
+    /// A Display source of the display the screen records, in a scene
+    /// without the screen (or with it off), is drawn from the screen's own
+    /// capture, frame blending and all (issue #64): the one furthest back.
+    /// Not while the screen shows, nor one of another display, nor one
+    /// that's off.
+    #[test]
+    fn a_display_in_the_screens_stead_is_drawn_from_its_capture() {
+        let mut s = setup();
+        let display = |key, id: &str| VisualCfg::new(key, Visual::Display { id: id.into(), name: id.into() });
+        s.visuals.extend([display(3, "D1"), display(4, "D2"), display(5, "D1")]);
+        s.layer_order = vec![LayerKey::Visual(5), LayerKey::Visual(4), LayerKey::Visual(3), LayerKey::Screen];
+        assert_eq!(s.recorded_visual("D1"), None, "the screen shows: it's drawn there");
+        s.screen.enabled = false;
+        assert_eq!(s.recorded_visual("D1"), Some(3), "the screen off: the one furthest back");
+        s.screen.enabled = true;
+        assert!(!s.remove_from_scene(LayerKey::Screen));
+        assert_eq!(s.recorded_visual("D1"), Some(3), "a scene without the screen");
+        assert_eq!(s.recorded_visual("D2"), Some(4));
+        assert_eq!(s.recorded_visual("D3"), None, "none shows the display it records");
+        s.visual_mut(3).unwrap().enabled = false;
+        assert_eq!(s.recorded_visual("D1"), Some(5), "one that's off isn't drawn");
+    }
+
     /// Copied and pasted into another scene, sources are the same ones
     /// there, front first, placed as they were; pasted where they are
     /// already, a picture is a copy of its own, a little down and right, in
@@ -4332,6 +4829,157 @@ mod scene_tests {
         assert!(video(&s).is_empty(), "its video gone");
     }
 
+    /// The app sources in the sound's list: (app, name, layer it's for).
+    fn app_sources(s: &RecordSettings) -> Vec<(String, String, Option<u64>)> {
+        s.audio_sources
+            .iter()
+            .filter_map(|a| match &a.kind {
+                SourceKind::App { bundle_id, .. } => Some((bundle_id.clone(), a.name.clone(), a.window)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn window(s: &mut RecordSettings, key: u64, app: &str, name: &str, sound: bool) {
+        s.visuals.push(VisualCfg::new(key, Visual::Window { app: app.into(), name: name.into(), sound, game_capture: true }));
+        s.layer_order.insert(0, LayerKey::Visual(key));
+    }
+
+    fn set_window(s: &mut RecordSettings, key: u64, to: Visual) {
+        if let Some(v) = s.visual_mut(key) {
+            v.visual = to;
+        }
+    }
+
+    /// A window layer with its sound on has its app in the sound's list, on
+    /// its own track and in the mix, named as the layer is; it follows the
+    /// layer to another app and goes with it, or with its sound off. One
+    /// whose app's sound can't be recorded has none, and one from before
+    /// (no `sound`) is left as it was.
+    #[test]
+    fn a_window_layers_sound_is_an_app_source() {
+        let mut s = setup();
+        let before = s.audio_sources.len();
+        let old: Visual = serde_json::from_str(r#"{"type": "window", "app": "game.exe", "name": "Game"}"#).unwrap();
+        assert!(matches!(old, Visual::Window { sound: false, .. }), "a layer from before keeps its sound off");
+        window(&mut s, 5, "Game.exe", "Game", true);
+        s.sync_window_sounds(|_| false);
+        assert!(app_sources(&s).is_empty(), "its sound can't be recorded");
+        s.sync_window_sounds(|_| true);
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("Game.exe".to_owned(), "Game".to_owned(), Some(5))]);
+        let a = s.audio_sources.last().unwrap();
+        assert!(a.enabled && a.in_mix && a.own_track);
+        assert_eq!(s.audio_sources.len(), before + 1);
+        let id = a.id.clone();
+        // Renamed: so is its source.
+        s.visual_mut(5).unwrap().title = Some("My game".into());
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s)[0].1, "My game");
+        // Switched to another app: the same source (its volume kept), on that app.
+        s.audio_sources.last_mut().unwrap().volume_db = -6.0;
+        s.visual_mut(5).unwrap().title = None;
+        set_window(&mut s, 5, Visual::Window { app: "discord.exe".into(), name: "Discord".into(), sound: true, game_capture: true });
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("discord.exe".to_owned(), "Discord".to_owned(), Some(5))]);
+        let a = s.audio_sources.last().unwrap();
+        assert_eq!((a.id.clone(), a.volume_db, a.kind.clone()), (id, -6.0, SourceKind::App { bundle_id: "discord.exe".into(), app_name: "Discord".into() }));
+        // Its sound off, then on again; then the layer gone.
+        set_window(&mut s, 5, Visual::Window { app: "discord.exe".into(), name: "Discord".into(), sound: false, game_capture: true });
+        s.sync_window_sounds(|_| true);
+        assert!(app_sources(&s).is_empty(), "its sound off");
+        set_window(&mut s, 5, Visual::Window { app: "discord.exe".into(), name: "Discord".into(), sound: true, game_capture: true });
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s).len(), 1);
+        assert!(s.remove_from_scene(LayerKey::Visual(5)));
+        s.sync_window_sounds(|_| true);
+        assert!(app_sources(&s).is_empty(), "its layer gone");
+        assert_eq!(s.audio_sources.len(), before);
+    }
+
+    /// An app already in the sound's list (added by hand) is used, not added
+    /// again, whatever the case of its executable's name; it's left there,
+    /// as it was, when the layer goes. Two layers of one app share one
+    /// source, and it stays while either wants it.
+    #[test]
+    fn a_window_layer_uses_its_apps_source_if_there_is_one() {
+        let mut s = setup();
+        let mut mine = AudioSourceCfg::new("Game sound", SourceKind::App { bundle_id: "game.exe".into(), app_name: "Game".into() });
+        mine.volume_db = -3.0;
+        s.audio_sources.push(mine);
+        window(&mut s, 5, "Game.exe", "Game", true);
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("game.exe".to_owned(), "Game sound".to_owned(), None)], "the one there is used");
+        // Switched to that app from another: its own goes, that one's used.
+        window(&mut s, 6, "discord.exe", "Discord", true);
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s).len(), 2);
+        set_window(&mut s, 6, Visual::Window { app: "GAME.EXE".into(), name: "Game".into(), sound: true, game_capture: true });
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("game.exe".to_owned(), "Game sound".to_owned(), None)]);
+        assert!(s.remove_from_scene(LayerKey::Visual(5)));
+        assert!(s.remove_from_scene(LayerKey::Visual(6)));
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("game.exe".to_owned(), "Game sound".to_owned(), None)], "added by hand: it stays");
+        assert_eq!(s.audio_sources.last().unwrap().volume_db, -3.0);
+
+        // Two layers of one app: one source, the first's; the second's once
+        // the first goes.
+        let mut s = setup();
+        window(&mut s, 5, "osu!.exe", "osu!", true);
+        window(&mut s, 6, "osu!.exe", "osu!", true);
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("osu!.exe".to_owned(), "osu!".to_owned(), Some(5))]);
+        let id = s.audio_sources.last().unwrap().id.clone();
+        assert!(s.remove_from_scene(LayerKey::Visual(5)));
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("osu!.exe".to_owned(), "osu!".to_owned(), Some(6))]);
+        assert_eq!(s.audio_sources.last().unwrap().id, id, "the same source, its volume and meter kept");
+    }
+
+    /// Taking the app's source out of the sound's list turns the sound of
+    /// every layer of that app off, so it isn't put back; another app's
+    /// layer is left alone.
+    #[test]
+    fn removing_a_window_layers_source_turns_its_sound_off() {
+        let mut s = setup();
+        window(&mut s, 5, "Game.exe", "Game", true);
+        window(&mut s, 6, "discord.exe", "Discord", true);
+        s.sync_window_sounds(|_| true);
+        let at = s.audio_sources.iter().position(|a| a.window == Some(5)).unwrap();
+        let gone = s.audio_sources.remove(at);
+        if let SourceKind::App { bundle_id, .. } = &gone.kind {
+            s.window_sounds_off(bundle_id);
+        }
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("discord.exe".to_owned(), "Discord".to_owned(), Some(6))]);
+        assert!(matches!(s.visual(5).unwrap().visual, Visual::Window { sound: false, .. }));
+        assert!(matches!(s.visual(6).unwrap().visual, Visual::Window { sound: true, .. }));
+    }
+
+    /// A copied preset's window layer has its app's source, linked to the
+    /// copy (its volume kept), and the two presets' don't touch.
+    #[test]
+    fn a_copied_presets_window_layer_keeps_its_sound() {
+        let mut s = setup();
+        window(&mut s, 5, "Game.exe", "Game", true);
+        s.sync_window_sounds(|_| true);
+        s.audio_sources.last_mut().unwrap().volume_db = -9.0;
+        let first = s.active_preset;
+        let p = s.add_preset("Copy", true);
+        s.switch_preset(p);
+        let copy = s.visuals.iter().find(|v| matches!(v.visual, Visual::Window { .. })).map(|v| v.key).unwrap();
+        assert_ne!(copy, 5);
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("Game.exe".to_owned(), "Game".to_owned(), Some(copy))]);
+        assert_eq!(s.audio_sources.last().unwrap().volume_db, -9.0);
+        let copied_id = s.audio_sources.last().unwrap().id.clone();
+        s.switch_preset(first);
+        s.sync_window_sounds(|_| true);
+        assert_eq!(app_sources(&s), vec![("Game.exe".to_owned(), "Game".to_owned(), Some(5))]);
+        assert_ne!(s.audio_sources.last().unwrap().id, copied_id, "a source of its own");
+    }
+
     #[test]
     fn reset_keeps_the_presets() {
         let mut s = setup();
@@ -4357,5 +5005,11 @@ mod scene_tests {
         let output = SourceKind::Output { device: "Speakers (Realtek(R) Audio)".into() };
         assert_eq!(serde_json::to_string(&output).unwrap(), r#"{"type":"output","device":"Speakers (Realtek(R) Audio)"}"#);
         assert_eq!(serde_json::from_str::<SourceKind>(&serde_json::to_string(&output).unwrap()).unwrap(), output);
+    }
+
+    #[test]
+    fn legacy_settings_json_defaults_to_h264() {
+        let s = RecordSettings::from_json(br#"{"fps":60,"video_bitrate_mbps":20}"#).expect("legacy json loads");
+        assert_eq!(s.codec, VideoCodec::H264);
     }
 }

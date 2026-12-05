@@ -17,14 +17,15 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Com::STGM_READ;
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFStartup};
-use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, GetLogicalDrives, QueryDosDeviceW, VerQueryValueW};
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage, CoInitializeEx};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -607,6 +608,12 @@ pub fn foreground_app_path() -> Option<(String, std::path::PathBuf)> {
     }
 }
 
+/// The window in focus, if one is.
+pub(crate) fn foreground_window() -> Option<HWND> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    (!hwnd.is_invalid()).then_some(hwnd)
+}
+
 pub(crate) fn foreground_app() -> Option<Foreground> {
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -705,11 +712,6 @@ pub fn app_window_size(exe: &str) -> Option<(u32, u32)> {
     let hwnd = find_app_window(exe).filter(|h| !window_minimized(*h))?;
     let (_, _, w, h) = client_area_in_capture(hwnd)?;
     (w >= 2 && h >= 2).then_some((w, h))
-}
-
-/// The full path of a running app, by executable name.
-pub(crate) fn running_app_path(exe: &str) -> Option<std::path::PathBuf> {
-    processes().iter().filter(|p| p.exe.eq_ignore_ascii_case(exe)).find_map(|p| image_path(p.pid)).map(Into::into)
 }
 
 /// The full path of the app a window belongs to.
@@ -829,8 +831,16 @@ pub(crate) fn hidden_command(exe: &std::path::Path) -> std::process::Command {
     cmd
 }
 
-/// Full path of a process's executable.
+/// Full path of a process's executable. Asked of the process when it lets
+/// us open it, else of the system. Some processes keep every other program
+/// out: anti-cheat does that with its game, and such a game was missing from
+/// every list of apps and never recorded (issue #62).
 pub(crate) fn image_path(pid: u32) -> Option<String> {
+    opened_image_path(pid).or_else(|| system_image_path(pid))
+}
+
+/// A process's executable's path, asked of the process itself.
+fn opened_image_path(pid: u32) -> Option<String> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 1024];
@@ -839,6 +849,170 @@ pub(crate) fn image_path(pid: u32) -> Option<String> {
         let _ = CloseHandle(handle);
         ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
     }
+}
+
+/// A process's executable's path, asked of the system, which tells anyone
+/// without the process being opened. It says it as a device path
+/// (`\Device\HarddiskVolume3\…`), given here on its drive (see [`drive_path`]).
+fn system_image_path(pid: u32) -> Option<String> {
+    windows_core::link!("ntdll.dll" "system" fn NtQuerySystemInformation(class: i32, info: *mut core::ffi::c_void, len: u32, returned: *mut u32) -> i32);
+    // UNICODE_STRING: its lengths are in bytes.
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        buffer: *mut u16,
+    }
+    // SYSTEM_PROCESS_ID_INFORMATION: a pid in, its executable's path out.
+    #[repr(C)]
+    struct ProcessIdInformation {
+        pid: usize,
+        image_name: UnicodeString,
+    }
+    const SYSTEM_PROCESS_ID_INFORMATION: i32 = 88;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+    let mut buf = vec![0u16; 512];
+    // A path longer than the room given: the room it needs comes back, and
+    // it's asked again with that.
+    for _ in 0..2 {
+        let mut info = ProcessIdInformation {
+            pid: pid as usize,
+            image_name: UnicodeString { length: 0, maximum_length: (buf.len() * 2) as u16, buffer: buf.as_mut_ptr() },
+        };
+        // SAFETY: the structure this class takes, its text going into `buf`,
+        // whose size in bytes it says.
+        let status = unsafe {
+            NtQuerySystemInformation(SYSTEM_PROCESS_ID_INFORMATION, (&raw mut info).cast(), std::mem::size_of::<ProcessIdInformation>() as u32, std::ptr::null_mut())
+        };
+        let needed = (info.image_name.maximum_length as usize).div_ceil(2).min(u16::MAX as usize / 2);
+        if status == STATUS_INFO_LENGTH_MISMATCH && needed > buf.len() {
+            buf = vec![0u16; needed];
+            continue;
+        }
+        let len = (info.image_name.length as usize / 2).min(buf.len());
+        if status < 0 || len == 0 {
+            return None;
+        }
+        return Some(drive_path(&String::from_utf16_lossy(&buf[..len]), &drives()));
+    }
+    None
+}
+
+/// Each drive letter with the device it stands for (`C:`,
+/// `\Device\HarddiskVolume3`).
+fn drives() -> Vec<(String, String)> {
+    // SAFETY: no arguments.
+    let letters = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|i| letters & (1u32 << i) != 0)
+        .filter_map(|i| {
+            let drive = format!("{}:", (b'A' + i) as char);
+            let name: Vec<u16> = drive.encode_utf16().chain([0]).collect();
+            let mut buf = [0u16; 512];
+            // SAFETY: a NUL-terminated name and room for the answer: the
+            // devices it stands for, each ending in a NUL, the first in use.
+            let len = unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut buf)) };
+            (len > 0).then(|| (drive, from_wide(&buf))).filter(|(_, device)| !device.is_empty())
+        })
+        .collect()
+}
+
+/// A device path (`\Device\HarddiskVolume3\Games\x.exe`) as the usual kind:
+/// on its drive's letter (`C:\Games\x.exe`, its device matched whole, so
+/// Volume1 isn't taken for Volume10), or as a network share's
+/// (`\\server\share\…`), else in the form Windows' file functions take a
+/// device path in (`\\?\GLOBALROOT\Device\…`).
+fn drive_path(device_path: &str, drives: &[(String, String)]) -> String {
+    // What follows `device` in the path, when the path is on it.
+    let on = |device: &str| {
+        let rest = device_path.get(device.len()..)?;
+        (!device.is_empty() && device_path[..device.len()].eq_ignore_ascii_case(device) && rest.starts_with('\\')).then_some(rest)
+    };
+    if let Some((drive, rest)) = drives.iter().find_map(|(drive, device)| Some((drive, on(device)?))) {
+        return format!("{drive}{rest}");
+    }
+    if let Some(rest) = on(r"\Device\Mup") {
+        return format!(r"\{rest}");
+    }
+    format!(r"\\?\GLOBALROOT{device_path}")
+}
+
+/// Whether process `pid` lets us open it, as the game capture hook does
+/// first (see `hook::HookCapture::start`). Anti-cheat keeps every other
+/// program out of its game's process.
+pub(crate) fn can_open(pid: u32) -> bool {
+    // SAFETY: a handle closed as soon as it's had.
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) } {
+        Ok(handle) => {
+            let _ = unsafe { CloseHandle(handle) };
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether process `pid` runs as administrator (elevated): `None` when its
+/// token can't be read. The game capture hook can't get into one from a
+/// program that doesn't (Windows keeps hooks out of programs above them).
+pub(crate) fn runs_elevated(pid: u32) -> Option<bool> {
+    // SAFETY: a handle closed as soon as it's had.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let elevated = token_elevated(process);
+    let _ = unsafe { CloseHandle(process) };
+    elevated
+}
+
+/// Whether Vibe Clip itself runs as administrator.
+pub(crate) fn elevated() -> bool {
+    static OWN: OnceLock<bool> = OnceLock::new();
+    *OWN.get_or_init(|| token_elevated(unsafe { GetCurrentProcess() }).unwrap_or(false))
+}
+
+/// Whether `process`'s token says it's elevated.
+fn token_elevated(process: windows::Win32::Foundation::HANDLE) -> Option<bool> {
+    use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    let mut token = windows::Win32::Foundation::HANDLE::default();
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut len = 0u32;
+    let read = unsafe { GetTokenInformation(token, TokenElevation, Some((&raw mut elevation).cast()), std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut len) };
+    let _ = unsafe { CloseHandle(token) };
+    read.ok().map(|()| elevation.TokenIsElevated != 0)
+}
+
+/// One run of a game: its process, and when it started (Windows gives a
+/// process's number to another once it's gone).
+pub(crate) type Launch = (u32, u64);
+
+/// The run of the program a window belongs to (see [`Launch`]), if its
+/// process lets us ask.
+pub(crate) fn launch_of(hwnd: HWND) -> Option<Launch> {
+    use windows::Win32::Foundation::FILETIME;
+    let pid = window_pid(hwnd);
+    // SAFETY: a handle closed as soon as it's had.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let read = unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+    let _ = unsafe { CloseHandle(process) };
+    read.ok()?;
+    Some((pid, (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)))
+}
+
+/// Whether a window's program takes messages within `within`: it isn't
+/// busy (a game still loading may not). The game capture hook loads when
+/// the game's window takes its next message.
+pub(crate) fn responding(hwnd: HWND, within: std::time::Duration) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL};
+    let ms = within.as_millis().min(u128::from(u32::MAX)) as u32;
+    unsafe { SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, ms, None) }.0 != 0
+}
+
+/// What a window's program calls itself (its file description, as Task
+/// Manager shows it), else its executable's name without `.exe`.
+pub(crate) fn window_app_name(hwnd: HWND, exe: &str) -> String {
+    let stem = exe.len().checked_sub(4).filter(|&n| exe.get(n..).is_some_and(|e| e.eq_ignore_ascii_case(".exe"))).map_or(exe, |n| &exe[..n]);
+    window_app_path(hwnd).and_then(|p| file_description(&p.to_string_lossy())).unwrap_or_else(|| stem.to_owned())
 }
 
 /// The "File description" from an executable's version info — what Task
@@ -1027,5 +1201,95 @@ mod tests {
         assert_eq!(version_string(&wide("\u{0}8\u{16}\u{1}FileV")), None);
         assert_eq!(version_string(&wide("  ")), None);
         assert_eq!(version_string(&[]), None);
+    }
+
+    /// A device path comes back on its drive's letter, its device matched
+    /// whole and in any case; on the network as a share; else in the form
+    /// Windows' file functions take.
+    #[test]
+    fn device_paths_on_their_drives() {
+        let drives = [("C:".to_owned(), r"\Device\HarddiskVolume1".to_owned()), ("D:".to_owned(), r"\Device\HarddiskVolume10".to_owned())];
+        assert_eq!(drive_path(r"\Device\HarddiskVolume10\Games\x.exe", &drives), r"D:\Games\x.exe");
+        assert_eq!(drive_path(r"\Device\HarddiskVolume1\Windows\x.exe", &drives), r"C:\Windows\x.exe");
+        assert_eq!(drive_path(r"\device\harddiskvolume1\x.exe", &drives), r"C:\x.exe");
+        assert_eq!(drive_path(r"\Device\Mup\server\share\x.exe", &drives), r"\\server\share\x.exe");
+        assert_eq!(drive_path(r"\Device\CdRom0\x.exe", &drives), r"\\?\GLOBALROOT\Device\CdRom0\x.exe");
+        // A drive whose device came back empty matches nothing.
+        assert_eq!(drive_path(r"\Device\HarddiskVolume1\x.exe", &[("C:".to_owned(), String::new())]), r"\\?\GLOBALROOT\Device\HarddiskVolume1\x.exe");
+    }
+
+    /// The system says where this test's own executable is, on its drive.
+    #[test]
+    fn the_system_says_where_a_process_is() {
+        let exe = std::env::current_exe().unwrap().to_string_lossy().to_lowercase();
+        assert_eq!(system_image_path(std::process::id()).map(|p| p.to_lowercase()), Some(exe));
+    }
+
+    /// A process no other program may open, as anti-cheat makes its game's
+    /// (issue #62): it's still found, by where its executable is, and known
+    /// to be shut.
+    #[test]
+    fn a_shut_process_is_still_found() {
+        use std::os::windows::io::AsRawHandle;
+        // As Vibe Clip runs: without the right to open any process, which
+        // CI's runner gives the tests (and nothing can be shut out from).
+        turn_off_debug_privilege();
+        let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let ping = std::path::Path::new(&system).join(r"System32\PING.EXE");
+        let mut child = hidden_command(&ping).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let pid = child.id();
+        let open_before = can_open(pid);
+        shut_out(windows::Win32::Foundation::HANDLE(child.as_raw_handle()));
+        let (open_after, opened, found) = (can_open(pid), opened_image_path(pid), image_path(pid));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(open_before);
+        assert!(!open_after, "still opens with its access list emptied: does this run with the right to open any process (SeDebugPrivilege)?");
+        assert_eq!(opened, None);
+        let found = found.expect("found without opening it").to_lowercase();
+        assert!(found.ends_with(r"\ping.exe") && found.as_bytes().get(1) == Some(&b':'), "{found}");
+    }
+
+    /// Turns off this process's right to open any process whatever its
+    /// access list (SeDebugPrivilege), for the rest of the test run. Most
+    /// processes never have it on; then this changes nothing.
+    fn turn_off_debug_privilege() {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+        use windows::Win32::Security::{
+            AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_DEBUG_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        // SAFETY: this process's own token, closed when done with; the
+        // privileges asked for live through the call.
+        unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token).unwrap();
+            let mut luid = LUID::default();
+            LookupPrivilegeValueW(windows::core::PCWSTR::null(), SE_DEBUG_NAME, &mut luid).unwrap();
+            let off = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: TOKEN_PRIVILEGES_ATTRIBUTES(0) }] };
+            AdjustTokenPrivileges(token, false, Some(&raw const off), 0, None, None).unwrap();
+            let _ = CloseHandle(token);
+        }
+    }
+
+    /// Empties a process's access list, so no one may open it any more (its
+    /// owner may still change the list): what anti-cheat does with its game.
+    fn shut_out(process: windows::Win32::Foundation::HANDLE) {
+        use windows::Win32::Security::{
+            ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, InitializeAcl, InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, SECURITY_DESCRIPTOR,
+            SetKernelObjectSecurity, SetSecurityDescriptorDacl,
+        };
+        // SAFETY: an empty list and a descriptor pointing at it, both kept
+        // here until the process has taken them.
+        unsafe {
+            let mut acl = ACL::default();
+            InitializeAcl(&mut acl, std::mem::size_of::<ACL>() as u32, ACL_REVISION).unwrap();
+            let mut sd = SECURITY_DESCRIPTOR::default();
+            let psd = PSECURITY_DESCRIPTOR((&raw mut sd).cast());
+            // SECURITY_DESCRIPTOR_REVISION.
+            InitializeSecurityDescriptor(psd, 1).unwrap();
+            SetSecurityDescriptorDacl(psd, true, Some(&raw const acl), false).unwrap();
+            SetKernelObjectSecurity(process, DACL_SECURITY_INFORMATION, psd).unwrap();
+        }
     }
 }

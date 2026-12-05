@@ -10,6 +10,8 @@
 
 use std::sync::mpsc::{self, Receiver};
 
+pub use crate::tray_badge::Status;
+
 /// What the tray asks for. Handled in the app's `logic`, which runs while the
 /// window is hidden too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,9 +41,9 @@ pub struct Tray {
     inner: Inner,
     #[cfg(target_os = "linux")]
     inner: ksni::blocking::Handle<linux::Item>,
-    /// What the menu shows now, so it's only changed when it changes.
+    /// What the menu and icon show now, so they're only changed when they change.
     #[cfg(target_os = "linux")]
-    buffering: std::cell::Cell<bool>,
+    shown: std::cell::Cell<(bool, Status)>,
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -51,39 +53,41 @@ struct Inner {
     buffer: tray_icon::menu::MenuItem,
     /// What the buffer item says now, so it's only changed when it changes.
     buffering: std::cell::Cell<Option<bool>>,
+    /// What the icon shows now.
+    status: std::cell::Cell<Status>,
+    /// macOS: opens the window when the app's opened again while it's
+    /// running (see `mac::Reopen`); kept here, as macOS doesn't keep it.
+    #[cfg(target_os = "macos")]
+    _reopen: Option<objc2::rc::Retained<mac::Reopen>>,
 }
 
-/// The tray / menu bar icon: the logo's glyph alone, as the bar's other icons
-/// are (the app icon, with its dark plate, looked small and boxed in there).
-/// Made from its SVG by `scripts/icons.py`.
+/// The tray / menu bar icon for `status`: the logo's glyph alone, as the
+/// bar's other icons are (the app icon, with its dark plate, looked small and
+/// boxed in there); while capturing, in the state's colour (`tray_badge`).
+/// Made from its SVG by `scripts/icons.py`. macOS: idle only
+/// (shown as a template image); capturing, `mac_icon` draws it.
 #[cfg(any(windows, target_os = "macos"))]
-fn tray_image() -> Option<tray_icon::Icon> {
+fn tray_image(status: Status) -> Option<tray_icon::Icon> {
     // macOS: 18 points high on a 2x display; macOS sizes it to the bar.
     #[cfg(target_os = "macos")]
-    let png: &[u8] = include_bytes!("../assets/tray-mac.png");
+    let img = {
+        let _ = status;
+        image::load_from_memory_with_format(include_bytes!("../assets/tray-mac.png"), image::ImageFormat::Png).ok()?.to_rgba8()
+    };
     // Windows: drawn at exactly the size the tray shows it at, which depends
     // on the display's scale (16 px at 100%, 24 at 150%, ...). Windows scaled
     // a bigger one down coarsely: it looked pixelated.
     #[cfg(windows)]
-    let png: &[u8] = {
+    let img = {
         use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
         // SAFETY: no arguments to get wrong.
         let want = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
-        const SIZES: [(i32, &[u8]); 8] = [
-            (16, include_bytes!("../assets/tray/glyph-16.png")),
-            (20, include_bytes!("../assets/tray/glyph-20.png")),
-            (24, include_bytes!("../assets/tray/glyph-24.png")),
-            (28, include_bytes!("../assets/tray/glyph-28.png")),
-            (32, include_bytes!("../assets/tray/glyph-32.png")),
-            (40, include_bytes!("../assets/tray/glyph-40.png")),
-            (48, include_bytes!("../assets/tray/glyph-48.png")),
-            (64, include_bytes!("../assets/tray/glyph-64.png")),
-        ];
+        const SIZES: [i32; 8] = [16, 20, 24, 28, 32, 40, 48, 64];
         // The size asked for, else the next bigger one (scaled down a little,
         // which stays smooth), else the biggest.
-        SIZES.iter().find(|(s, _)| *s >= want).unwrap_or(&SIZES[SIZES.len() - 1]).1
+        let at = SIZES.iter().position(|s| *s >= want).unwrap_or(SIZES.len() - 1);
+        image::load_from_memory_with_format(crate::tray_badge::glyph_pngs(status)[at], image::ImageFormat::Png).ok()?.to_rgba8()
     };
-    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     tray_icon::Icon::from_rgba(img.into_raw(), w, h).ok()
 }
@@ -107,11 +111,11 @@ impl Tray {
             let quit = MenuItem::new("Quit Vibe Clip", true, None);
             let menu = Menu::new();
             menu.append_items(&[&open, &PredefinedMenuItem::separator(), &save, &buffer, &PredefinedMenuItem::separator(), &quit]).ok()?;
-            let image = tray_image()?;
+            let image = tray_image(Status::Idle)?;
             // macOS: a template image, tinted by macOS to suit the menu bar
             // (white on a dark one, black on a light one), as its own icons.
             let built = TrayIconBuilder::new()
-                .with_tooltip("Vibe Clip")
+                .with_tooltip(Status::Idle.tooltip())
                 .with_icon(image)
                 .with_icon_as_template(cfg!(target_os = "macos"))
                 .with_menu(Box::new(menu))
@@ -132,6 +136,8 @@ impl Tray {
                     menu_ctx.request_repaint();
                 }
             }));
+            #[cfg(target_os = "macos")]
+            let _reopen = mac::Reopen::listen(tx.clone(), ctx.clone());
             let click_ctx = ctx.clone();
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
                 if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
@@ -139,12 +145,23 @@ impl Tray {
                     click_ctx.request_repaint();
                 }
             }));
-            Some(Self { rx, inner: Inner { _icon: tray, save, buffer, buffering: Default::default() } })
+            Some(Self {
+                rx,
+                inner: Inner {
+                    _icon: tray,
+                    save,
+                    buffer,
+                    buffering: Default::default(),
+                    status: std::cell::Cell::new(Status::Idle),
+                    #[cfg(target_os = "macos")]
+                    _reopen,
+                },
+            })
         }
         #[cfg(target_os = "linux")]
         {
             let inner = linux::spawn(ctx, tx, quick)?;
-            Some(Self { rx, inner, buffering: Default::default() })
+            Some(Self { rx, inner, shown: std::cell::Cell::new((false, Status::Idle)) })
         }
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
@@ -158,8 +175,8 @@ impl Tray {
         self.rx.try_iter().collect()
     }
 
-    /// Keep the menu in step with capture.
-    pub fn update(&self, buffering: bool) {
+    /// Keep the menu and the icon (and its tooltip) in step with capture.
+    pub fn update(&self, buffering: bool, status: Status) {
         #[cfg(any(windows, target_os = "macos"))]
         {
             let i = &self.inner;
@@ -168,14 +185,172 @@ impl Tray {
                 i.save.set_enabled(buffering);
                 i.buffer.set_text(if buffering { "Stop clipping" } else { "Start clipping" });
             }
+            if i.status.replace(status) != status {
+                #[cfg(windows)]
+                if let Some(icon) = tray_image(status) {
+                    let _ = i._icon.set_icon(Some(icon));
+                }
+                #[cfg(target_os = "macos")]
+                mac_icon::show(&i._icon, status);
+                let _ = i._icon.set_tooltip(Some(status.tooltip()));
+            }
         }
-        // Only when it changed: each update tells the desktop to redraw the menu.
+        // Only when it changed: each update tells the desktop to redraw.
         #[cfg(target_os = "linux")]
-        if self.buffering.replace(buffering) != buffering {
-            self.inner.update(|item| item.buffering = buffering);
+        if self.shown.replace((buffering, status)) != (buffering, status) {
+            self.inner.update(|item| {
+                item.buffering = buffering;
+                item.status = status;
+            });
         }
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-        let _ = buffering;
+        let _ = (buffering, status);
+    }
+}
+
+/// macOS's menu bar icon. Idle, the glyph as a template image, which macOS
+/// tints to suit the bar (black on a light one, white on a dark one), as its
+/// own icons. Capturing, in colour as on Windows, which a template can't be:
+/// the glyph in the state's colour. The bar
+/// can be light or dark whatever the system's look is (it follows the
+/// wallpaper), so the image is one macOS draws itself each time the bar's
+/// look changes (a drawing handler), picking the one for that look.
+#[cfg(target_os = "macos")]
+mod mac_icon {
+    use objc2::rc::Retained;
+    use objc2::runtime::Bool;
+    use objc2::{AllocAnyThread as _, MainThreadMarker};
+    use objc2_app_kit::{NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSImage};
+    use objc2_foundation::{NSArray, NSData, NSRect, NSSize};
+
+    use super::Status;
+
+    pub fn show(tray: &tray_icon::TrayIcon, status: Status) {
+        if status == Status::Idle {
+            // Its `set_icon` drops the template flag: this keeps it.
+            if let Some(icon) = super::tray_image(status) {
+                let _ = tray.set_icon_with_as_template(Some(icon), true);
+            }
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let (Some(item), Some(image)) = (tray.ns_status_item(), coloured(status)) else { return };
+        if let Some(button) = item.button(mtm) {
+            button.setImage(Some(&image));
+        }
+    }
+
+    /// `status`'s icon, for a light bar or a dark one as it's drawn.
+    fn coloured(status: Status) -> Option<Retained<NSImage>> {
+        let load = |png: &[u8]| image::load_from_memory_with_format(png, image::ImageFormat::Png).ok().map(|i| i.to_rgba8());
+        let glyph = load(include_bytes!("../assets/tray-mac.png"))?;
+        let ns_image = |dark: bool| {
+            let img = crate::tray_badge::mac_coloured(&glyph, status, dark);
+            let mut png = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+            NSImage::initWithData(NSImage::alloc(), &NSData::from_vec(png))
+        };
+        let (light, dark) = (ns_image(false)?, ns_image(true)?);
+        let handler = block2::RcBlock::new(move |rect: NSRect| -> Bool {
+            // SAFETY: AppKit's constant appearance names.
+            let (aqua, dark_aqua) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+            let best = NSAppearance::currentDrawingAppearance().bestMatchFromAppearancesWithNames(&NSArray::from_slice(&[aqua, dark_aqua]));
+            let on_dark = best.is_some_and(|name| &*name == dark_aqua);
+            if on_dark { &dark } else { &light }.drawInRect(rect);
+            Bool::YES
+        });
+        // 18 points, as tray-icon sizes the idle one.
+        Some(NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(18.0, 18.0), false, &handler))
+    }
+}
+
+/// macOS: the app opened again while it runs (its Dock icon clicked, or
+/// opened from Finder, Launchpad or Spotlight) opens the window, as it does
+/// in apps that keep running with no window. macOS asks by sending the app a
+/// "reopen" Apple event, which AppKit answers by asking the app's delegate
+/// (`applicationShouldHandleReopen:hasVisibleWindows:`), and by itself only
+/// brings back a minimized window: hidden in the menu bar, the window stayed
+/// hidden. The delegate is winit's, which doesn't answer it, so the event
+/// is handled here instead, as AppKit itself does (`NSAppleEventManager`).
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::sync::mpsc;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObject};
+    use objc2::{AnyThread as _, DefinedClass as _, define_class, msg_send, sel};
+
+    use super::Cmd;
+
+    /// `kCoreEventClass`, `kAEReopenApplication` (the Apple event's class and
+    /// id, four-character codes).
+    const CORE_EVENT_CLASS: u32 = u32::from_be_bytes(*b"aevt");
+    const REOPEN_APPLICATION: u32 = u32::from_be_bytes(*b"rapp");
+
+    pub struct Ivars {
+        tx: mpsc::Sender<Cmd>,
+        ctx: egui::Context,
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements; the class has
+        // no Drop impl (its ivars do, which is fine).
+        #[unsafe(super(NSObject))]
+        #[name = "VibeClipReopen"]
+        #[ivars = Ivars]
+        pub struct Reopen;
+
+        impl Reopen {
+            #[unsafe(method(handleReopen:withReplyEvent:))]
+            fn handle_reopen(&self, _event: &AnyObject, _reply: &AnyObject) {
+                let _ = self.ivars().tx.send(Cmd::Open);
+                self.ivars().ctx.request_repaint();
+            }
+        }
+    );
+
+    impl Reopen {
+        /// Handles the reopen event from now on, until it's dropped. `None`
+        /// off the main thread.
+        pub fn listen(tx: mpsc::Sender<Cmd>, ctx: egui::Context) -> Option<Retained<Self>> {
+            objc2::MainThreadMarker::new()?;
+            let this = Self::alloc().set_ivars(Ivars { tx, ctx });
+            // SAFETY: NSObject's `init`.
+            let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+            // SAFETY: the class method that gives the shared manager.
+            let manager: Retained<NSObject> = unsafe { msg_send![objc2::class!(NSAppleEventManager), sharedAppleEventManager] };
+            // SAFETY: the selector is the handler's, with the two descriptors
+            // it's called with; the manager doesn't keep the handler, so it's
+            // kept by the tray (`Inner`) and taken off again as it goes.
+            unsafe {
+                let _: () = msg_send![&manager, setEventHandler: &*this, andSelector: sel!(handleReopen:withReplyEvent:), forEventClass: CORE_EVENT_CLASS, andEventID: REOPEN_APPLICATION];
+            }
+            Some(this)
+        }
+    }
+
+    impl Drop for Ivars {
+        fn drop(&mut self) {
+            // Gone with the tray (as the app quits): no handler left behind.
+            // SAFETY: the manager's own methods, with the codes they take.
+            let manager: Retained<NSObject> = unsafe { msg_send![objc2::class!(NSAppleEventManager), sharedAppleEventManager] };
+            unsafe {
+                let _: () = msg_send![&manager, removeEventHandlerForEventClass: CORE_EVENT_CLASS, andEventID: REOPEN_APPLICATION];
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The codes are the four characters, first one highest, as Apple's
+        /// headers have them ('aevt' is 0x61657674).
+        #[test]
+        fn four_character_codes() {
+            assert_eq!(CORE_EVENT_CLASS, 0x6165_7674);
+            assert_eq!(REOPEN_APPLICATION, 0x7261_7070);
+        }
     }
 }
 
@@ -204,7 +379,9 @@ mod linux {
 
     /// The tray item: what it shows, and where its clicks go.
     pub struct Item {
-        icon: Vec<ksni::Icon>,
+        /// The glyph at each size trays show, for each state.
+        icons: [Vec<ksni::Icon>; 4],
+        pub status: super::Status,
         tx: mpsc::Sender<Cmd>,
         ctx: egui::Context,
         quick: crate::service::QuickSave,
@@ -242,10 +419,10 @@ mod linux {
             "Vibe Clip".into()
         }
         fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-            self.icon.clone()
+            self.icons[self.status as usize].clone()
         }
         fn tool_tip(&self) -> ksni::ToolTip {
-            ksni::ToolTip { title: "Vibe Clip".into(), ..Default::default() }
+            ksni::ToolTip { title: self.status.tooltip().into(), ..Default::default() }
         }
         /// A left click opens the window.
         fn activate(&mut self, _x: i32, _y: i32) {
@@ -279,28 +456,21 @@ mod linux {
             return None;
         }
         // The glyph alone, as the tray's other icons are (and as on Windows),
-        // drawn at the sizes trays show (16–64 px), for the tray to pick
-        // from; ARGB32 in network byte order as StatusNotifierItem wants it.
-        const SIZES: [&[u8]; 8] = [
-            include_bytes!("../assets/tray/glyph-16.png"),
-            include_bytes!("../assets/tray/glyph-20.png"),
-            include_bytes!("../assets/tray/glyph-24.png"),
-            include_bytes!("../assets/tray/glyph-28.png"),
-            include_bytes!("../assets/tray/glyph-32.png"),
-            include_bytes!("../assets/tray/glyph-40.png"),
-            include_bytes!("../assets/tray/glyph-48.png"),
-            include_bytes!("../assets/tray/glyph-64.png"),
-        ];
-        let sizes: Vec<ksni::Icon> = SIZES
-            .iter()
-            .filter_map(|png| image::load_from_memory_with_format(png, image::ImageFormat::Png).ok())
-            .map(|img| {
-                let img = img.to_rgba8();
-                let data = img.pixels().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
-                ksni::Icon { width: img.width() as i32, height: img.height() as i32, data }
-            })
-            .collect();
-        let item = Item { icon: sizes, tx, ctx: ctx.clone(), quick, buffering: false };
+        // coloured while capturing, drawn at the sizes trays
+        // show (16-64 px), for the tray to pick from; ARGB32 in network byte
+        // order as StatusNotifierItem wants it.
+        let icons = [super::Status::Idle, super::Status::Clipping, super::Status::Recording, super::Status::Streaming].map(|status| {
+            crate::tray_badge::glyph_pngs(status)
+                .iter()
+                .filter_map(|png| image::load_from_memory_with_format(png, image::ImageFormat::Png).ok())
+                .map(|img| {
+                    let img = img.to_rgba8();
+                    let data = img.pixels().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
+                    ksni::Icon { width: img.width() as i32, height: img.height() as i32, data }
+                })
+                .collect()
+        });
+        let item = Item { icons, status: super::Status::Idle, tx, ctx: ctx.clone(), quick, buffering: false };
         match item.spawn() {
             Ok(handle) => Some(handle),
             Err(e) => {
@@ -359,10 +529,18 @@ fn from_build_folder() -> bool {
 }
 
 /// The Cargo build folder (`target`) this copy runs from, if it's a build of
-/// your own.
+/// your own: the folder it's in that Cargo tagged as its own (`CACHEDIR.TAG`)
+/// or keeps its note of the compiler in (`.rustc_info.json`), or failing
+/// those, the one holding a build's bookkeeping (`debug/.fingerprint`).
+/// Cargo tags only a folder it makes, not one that was there (a mounted
+/// volume, CI's cache put back before the build); and tests run from deeper
+/// in it than the app (`debug/build/<package>/<hash>/out` in newer Cargo).
 pub(crate) fn build_folder() -> Option<std::path::PathBuf> {
+    use std::path::Path;
     let exe = std::env::current_exe().ok()?;
-    exe.ancestors().skip(1).take(3).find(|dir| dir.join("CACHEDIR.TAG").is_file()).map(std::path::Path::to_path_buf)
+    let up = || exe.ancestors().skip(1);
+    let cargos = |dir: &Path| std::fs::read_to_string(dir.join("CACHEDIR.TAG")).is_ok_and(|t| t.contains("cargo")) || dir.join(".rustc_info.json").is_file();
+    up().find(|dir| cargos(dir)).or_else(|| up().find(|dir| dir.join(".fingerprint").is_dir()).and_then(Path::parent)).map(Path::to_path_buf)
 }
 
 /// A build of your own, started while another Vibe Clip runs (the installed
@@ -446,17 +624,22 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// A port of the test's own, for a Vibe Clip "already running" on it.
-    fn spare_port() -> u16 {
-        TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port()
+    /// A listener on a port no one else has, and its port: the system picks
+    /// it, and it stays taken (a port found free and let go of, then taken
+    /// again, can be another test's by then).
+    fn taken_port() -> (TcpListener, u16) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
     }
 
     /// One already running answers "show" by showing itself, and "quit" by
     /// saying it will and quitting.
     #[test]
     fn answers_show_and_quit() {
-        let port = spare_port();
+        let (listener, port) = taken_port();
         let (tx, rx) = mpsc::channel();
-        serve(TcpListener::bind(("127.0.0.1", port)).unwrap(), &egui::Context::default(), tx, None);
+        serve(listener, &egui::Context::default(), tx, None);
         let mut show = TcpStream::connect(("127.0.0.1", port)).unwrap();
         show.write_all(b"show").unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Cmd::Open));
@@ -474,8 +657,7 @@ mod tests {
     #[test]
     fn a_build_of_your_own_takes_over() {
         assert!(from_build_folder());
-        let port = spare_port();
-        let running = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let (running, port) = taken_port();
         let quitting = std::thread::spawn(move || {
             let (mut stream, _) = running.accept().unwrap();
             let mut word = [0u8; 4];
@@ -493,8 +675,7 @@ mod tests {
     /// knows "show") is left running, and the build of your own exits, at once.
     #[test]
     fn an_older_one_is_left_running() {
-        let port = spare_port();
-        let running = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let (running, port) = taken_port();
         std::thread::spawn(move || {
             for mut stream in running.incoming().flatten() {
                 let mut word = [0u8; 4];

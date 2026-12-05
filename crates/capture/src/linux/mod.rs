@@ -58,6 +58,19 @@ mod screen;
 mod vkenc;
 mod web;
 mod web_engine;
+
+/// What encodes AV1 here: NVIDIA's encoder driven directly (`nvenc`), else
+/// ffmpeg's for the card (VA-API's; NVENC's too, where ours didn't start),
+/// and SVT-AV1 on the CPU. A moment: off the window's thread.
+pub fn av1_support() -> crate::Av1Support {
+    let nvenc = nvenc::av1_works();
+    let ffmpeg = ffmpeg::av1_support(!nvenc);
+    crate::Av1Support { hardware: nvenc || ffmpeg.hardware, software: ffmpeg.software }
+}
+
+pub fn av1_decode_available() -> bool {
+    decode::av1_decode_available()
+}
 mod web_host;
 mod web_wire;
 mod wl_outputs;
@@ -80,14 +93,14 @@ pub(crate) use layers::{app_window_size, video_size};
 pub use kwin::helper as kde_stream_helper;
 pub use web_host::helper as web_helper;
 
-use crate::mixer::{self, Clock, LiveAudio, MixChange, MixInput};
+use crate::mixer::{self, Clock, LiveAudio, MixChange, MixInput, OwnTrack, TrackBlock, TrackTx};
 use crate::mp4file::Layout;
 use crate::mp4mux::Spec;
 use crate::outputs::{Capture, Outputs};
 use crate::shutter::Shutter;
-use crate::sources::{AudioCapture, mix_inputs, track_layout};
+use crate::sources::{AudioCapture, CaptureTracks, mix_inputs, sort_tracks, start_tracks};
 use crate::stream::StreamSettings;
-use crate::writer::{self, Writer};
+use crate::writer::{self, NewTrack, Writer};
 use crate::{AUDIO_BITRATE, BlendShape, Device, EncodeSettings, Mode, Recorder, Running, VideoSource};
 use image::Canvas;
 
@@ -320,8 +333,8 @@ impl Recorder for LinuxRecorder {
         self.outputs.start(mode, settings, |s, mov| Session::start(s, &live, mov))
     }
 
-    fn save_clip(&mut self, dir: &Path) -> Result<crate::PendingClip> {
-        self.outputs.save_clip(dir)
+    fn save_clip_of(&mut self, dir: &Path, seconds: Option<u32>) -> Result<crate::PendingClip> {
+        self.outputs.save_clip(dir, seconds)
     }
 
     fn stop(&mut self, mode: Mode, dir: Option<&Path>) -> Result<Option<PathBuf>> {
@@ -498,6 +511,12 @@ impl Feed {
         self.0.source.read().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether `latest` is its pictures (a display's capture is shared by
+    /// whoever shows it: a Display source of the display it records).
+    fn is(&self, latest: &Arc<screen::Latest>) -> bool {
+        matches!(&*self.source(), Source::Screen(s) if Arc::ptr_eq(&s.latest, latest))
+    }
+
     /// A picture number of the source's as one of ours.
     fn ours(&self, seq: u64) -> u64 {
         let n = seq + self.0.base.load(Ordering::Relaxed);
@@ -631,6 +650,8 @@ struct Session {
     mix_changes: Option<Sender<MixChange>>,
     /// AAC encoder threads, one per track; they end when the mixer drops its senders.
     encoders: Vec<JoinHandle<()>>,
+    /// Which sources have a track of their own: one added gets one.
+    tracks: CaptureTracks,
     writer_tx: Sender<writer::Command>,
     writer: Option<Writer>,
     /// Frames a second, the frame's size, and whether the graphics card's
@@ -670,7 +691,7 @@ impl Capture for Session {
             let every = (self.fps / r.fps.max(1)).max(1) as i64;
             let size = crate::output_size(self.size.0, self.size.1, r.short_side);
             let input = if self.on_card { size } else { self.size };
-            let encoder = ffmpeg::H264::stream(input, size, r.fps, r.kbps, self.hardware, i, self.writer_tx.clone())?;
+            let encoder = ffmpeg::Video::stream(input, size, r.fps, r.kbps, self.hardware, i, self.writer_tx.clone())?;
             outs.push(StreamOut { every, size, scaled: None, sum: None, summing: None, encoder, dropped: 0 });
         }
         *self.ctl.stream.lock().unwrap() = Some(outs);
@@ -690,12 +711,11 @@ impl Session {
         let (width, height) = feed.recorded_size(s.size);
         let clock = Arc::new(Clock::default());
 
-        let (titles, comment, has_rest) = track_layout(&s.sources);
-        let tracks = titles.len();
+        let (titles, roles): (Vec<String>, Vec<writer::Role>) = start_tracks(&s.sources).into_iter().unzip();
         let layout = Layout {
-            spec: Spec { width, height, fps: s.fps, audio_titles: titles, audio_bitrate: AUDIO_BITRATE, comment, mov, reorder: 0 },
+            spec: Spec { width, height, fps: s.fps, audio_titles: titles, audio_bitrate: AUDIO_BITRATE, comment: String::new(), mov, reorder: 0 },
         };
-        let writer = Writer::new(layout, s.fps);
+        let writer = Writer::new(layout, roles.clone(), s.fps);
         let writer_tx = writer.tx.clone();
 
         let mut session = Self {
@@ -706,11 +726,12 @@ impl Session {
             mixer: None,
             mix_changes: None,
             encoders: Vec::new(),
+            tracks: CaptureTracks::new(&s.sources, roles.len()),
             writer_tx,
             writer: Some(writer),
             fps: s.fps,
             size: (width, height),
-            hardware: s.use_hardware,
+            hardware: s.encoder != crate::EncoderMode::Software,
             on_card: false,
             ctl: PacerCtl::default(),
         };
@@ -718,21 +739,19 @@ impl Session {
             // One PCM channel + AAC encoder per track, in layout order: the
             // mix, each own track, the rest.
             let mut pcm_senders = Vec::new();
-            for track in 0..tracks {
-                let (tx, rx) = mpsc::channel::<Vec<f32>>();
+            for track in 0..roles.len() {
+                let (tx, rx) = mpsc::channel::<TrackBlock>();
                 pcm_senders.push(tx);
                 session.encoders.push(ffmpeg::spawn_aac(track, AUDIO_BITRATE, rx, session.writer_tx.clone())?);
             }
-            let mut tracks = pcm_senders.into_iter();
-            let mix_track = tracks.next();
+            let (sums, mut own) = sort_tracks(&roles, pcm_senders);
             let audio = AudioCapture::start(&s.sources, live, clock.clone())?;
-            let inputs = mix_inputs(&s.sources, &audio.feeds, live, |_| tracks.next());
-            let rest_track = if has_rest { tracks.next() } else { None };
+            let inputs = mix_inputs(&s.sources, &audio.feeds, live, |_| own.next());
             session.audio = Some(audio);
             let stop = Arc::new(AtomicBool::new(false));
             let (mix_changes, changes) = mpsc::channel();
             session.mix_changes = Some(mix_changes);
-            let mixer = mixer::spawn_changing_mixer(inputs, changes, mix_track, rest_track, live.clone(), clock.clone(), host_now, MIX_LATENCY, stop.clone());
+            let mixer = mixer::spawn_changing_mixer(inputs, changes, sums, live.clone(), clock.clone(), host_now, MIX_LATENCY, stop.clone());
             session.mixer = Some((stop, mixer));
 
             let picture = Picture::new(feed.clone(), width, height, s.fps, s.screen.clone(), s.layers.clone());
@@ -773,8 +792,20 @@ impl Session {
             let _ = changes.send(MixChange::Remove(source.id));
         }
         for (source, feed) in added {
-            eprintln!("audio source \"{}\": added while capturing, into the mix", source.name);
-            let input = MixInput { channel: live.channel(&source.id), id: source.id, feed, in_mix: source.in_mix, track: None };
+            let track = self.tracks.new_track(&source).and_then(|(index, role)| match start_track(index, role, &source, &self.writer_tx) {
+                Ok((tx, encoder)) => {
+                    self.encoders.push(encoder);
+                    Some(OwnTrack { tx, late: true })
+                }
+                Err(e) => {
+                    eprintln!("audio source \"{}\": its own track couldn't start: {e:#}", source.name);
+                    self.tracks.not_started(&source);
+                    None
+                }
+            });
+            let into = if track.is_some() { "into the mix and a track of its own" } else { "into the mix" };
+            eprintln!("audio source \"{}\": added while capturing, {into}", source.name);
+            let input = MixInput { channel: live.channel(&source.id), id: source.id, feed, in_mix: source.in_mix, track, buses: Vec::new(), covered: false };
             let _ = changes.send(MixChange::Add(input));
         }
         true
@@ -831,6 +862,11 @@ struct Picture {
     /// The other layers' pictures, and what of them shows now.
     feeds: layers::Feeds,
     stack: layers::Stack,
+    /// Each Display and Window source frame blended on its own: its layer's
+    /// id, and its blend for the frame being made (with a number that's
+    /// another whenever it's another picture), drawn in its stead (see
+    /// `blend`).
+    blends: Vec<(u64, layers::Pixels, u64)>,
     /// What the canvas shows: the screen picture's number, where it went,
     /// and the other layers' (`Stack::key`).
     shows: Option<(u64, crate::ScreenPlacement, layers::StackKey)>,
@@ -846,15 +882,27 @@ impl Picture {
         let gpu = screen::gpu_frames().map(|g| gpu_frame::GpuPicture::new(g, width, height, placed));
         let mut canvas = if gpu.is_some() { Canvas::new(0, 0) } else { Canvas::new(width, height) };
         canvas.clear();
-        Self { feed, width, height, canvas, gpu, screen, feeds: layers::Feeds::new(layers, fps), stack: layers::Stack::main_only(), shows: None, nv12: Vec::new(), version: 0 }
+        Self { feed, width, height, canvas, gpu, screen, feeds: layers::Feeds::new(layers, fps), stack: layers::Stack::main_only(), blends: Vec::new(), shows: None, nv12: Vec::new(), version: 0 }
+    }
+
+    /// Whether the frames show the recording's own picture, as `layers`
+    /// last had them: the scene has it, turned on.
+    fn main_shown(&self) -> bool {
+        self.stack.main && !self.screen.lock().unwrap().hidden
     }
 
     /// Where the screen goes now (hidden when the list hasn't it: a scene
     /// without the screen), and what of the other layers shows: on the
     /// card, for the frames made there next (a set of layers that changed
-    /// is drawn again).
+    /// is drawn again). A layer with a blend (`blends`) shows that.
     fn layers(&mut self) -> crate::ScreenPlacement {
         self.stack = self.feeds.stack();
+        for l in self.stack.under.iter_mut().chain(self.stack.over.iter_mut()) {
+            if let Some((_, pixels, seq)) = self.blends.iter().find(|(id, ..)| *id == l.id) {
+                l.pixels = pixels.clone();
+                l.seq = *seq;
+            }
+        }
         let mut placed = *self.screen.lock().unwrap();
         placed.hidden |= !self.stack.main;
         if let Some(g) = &mut self.gpu {
@@ -974,14 +1022,14 @@ fn skipped(dropped: &mut u64, n: u64) {
     }
 }
 
-/// The recording's video encoder: NVIDIA's, driven directly (`nvenc`); else
-/// the card's through Vulkan Video (`vkenc`: AMD's, Intel's), where the
-/// frame is made on the card; else ffmpeg's (`ffmpeg`: VA-API, x264 or
-/// OpenH264).
+/// The recording's video encoder: NVIDIA's, driven directly (`nvenc`: H.264
+/// or AV1); else for H.264 the card's through Vulkan Video (`vkenc`: AMD's,
+/// Intel's), where the frame is made on the card; else ffmpeg's (`ffmpeg`:
+/// VA-API, x264 or OpenH264; for AV1 VA-API's or SVT-AV1).
 pub(super) enum VideoEncoder {
     Nvenc(nvenc::Nvenc),
     Vulkan(vkenc::VkEncoder),
-    Ffmpeg(ffmpeg::H264),
+    Ffmpeg(ffmpeg::Video),
 }
 
 impl VideoEncoder {
@@ -990,21 +1038,46 @@ impl VideoEncoder {
         // ffmpeg's), even where another would start, to compare.
         let only = std::env::var("VIBECLIP_ENCODER").ok();
         let wanted = |name: &str| only.as_deref().is_none_or(|o| o == name);
-        if s.use_hardware && wanted("nvenc") {
-            match nvenc::Nvenc::start(width, height, s.fps, s.video_bitrate_kbps, out.clone(), picture.map(|p| p as &dyn gpu_frame::Nv12Source), false) {
+        let hardware = s.encoder != crate::EncoderMode::Software;
+        let gpu_picture = picture.map(|p| p as &dyn gpu_frame::Nv12Source);
+        // AV1: NVIDIA's encoder, else ffmpeg's (the card's through VA-API,
+        // else SVT-AV1 on the CPU). Where none works (settings from another
+        // computer: the app asks for H.264 then), H.264 at the bitrate that
+        // keeps the same detail, from the best H.264 encoder here.
+        let h264;
+        let s = if s.codec == crate::VideoCodec::Av1 {
+            if hardware && wanted("nvenc") {
+                match nvenc::Nvenc::start(width, height, s.fps, s.video_bitrate_kbps, crate::VideoCodec::Av1, out.clone(), gpu_picture, false) {
+                    Ok(Some(e)) => return Ok(Self::Nvenc(e)),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("NVIDIA's AV1 encoder didn't start: {e:#}"),
+                }
+            }
+            match ffmpeg::encoder(crate::VideoCodec::Av1, s.encoder) {
+                Ok(_) => return Ok(Self::Ffmpeg(ffmpeg::Video::start(width, height, s, out)?)),
+                Err(e) => eprintln!("{e:#}: recording H.264"),
+            }
+            let kbps = crate::VideoCodec::Av1.equivalent_kbps(s.video_bitrate_kbps, crate::VideoCodec::H264);
+            h264 = EncodeSettings { codec: crate::VideoCodec::H264, video_bitrate_kbps: kbps, ..s.clone() };
+            &h264
+        } else {
+            s
+        };
+        if hardware && wanted("nvenc") {
+            match nvenc::Nvenc::start(width, height, s.fps, s.video_bitrate_kbps, crate::VideoCodec::H264, out.clone(), gpu_picture, false) {
                 Ok(Some(e)) => return Ok(Self::Nvenc(e)),
                 Ok(None) => {}
                 Err(e) => eprintln!("NVIDIA's video encoder didn't start: {e:#}"),
             }
         }
-        if let (true, true, Some(p)) = (s.use_hardware, wanted("vulkan"), picture) {
+        if let (true, true, Some(p)) = (hardware, wanted("vulkan"), picture) {
             match vkenc::VkEncoder::start(width, height, s.fps, s.video_bitrate_kbps, out.clone(), p, false) {
                 Ok(Some(e)) => return Ok(Self::Vulkan(e)),
                 Ok(None) => {}
                 Err(e) => eprintln!("the card's video encoder (Vulkan Video) didn't start: {e:#}"),
             }
         }
-        Ok(Self::Ffmpeg(ffmpeg::H264::start(width, height, s, out)?))
+        Ok(Self::Ffmpeg(ffmpeg::Video::start(width, height, s, out)?))
     }
 
     /// Whether it takes the picture as NV12 in our memory (`Picture::nv12`),
@@ -1084,7 +1157,7 @@ struct StreamOut {
     /// with its first), and which of its frames is being made.
     sum: Option<gpu_frame::FrameSum>,
     summing: Option<i64>,
-    encoder: ffmpeg::H264,
+    encoder: ffmpeg::Video,
     /// Frames its encoder couldn't take.
     dropped: u64,
 }
@@ -1240,6 +1313,7 @@ impl Timing {
             }
             Timing::Plain { .. } => None,
             Timing::Blend(b) if looks == 1 => {
+                b.let_go_of_layers(pace);
                 if let Some(g) = &mut pace.picture.gpu {
                     g.stop_blending();
                 }
@@ -1427,9 +1501,66 @@ impl Drop for PreviewCapture {
     }
 }
 
+/// Start audio track `index` (`role`) for `source`, added while capturing:
+/// its encoder, and the writer told of it. Its sound goes to what's
+/// returned.
+fn start_track(index: usize, role: writer::Role, source: &crate::sources::AudioSource, out: &Sender<writer::Command>) -> Result<(TrackTx, JoinHandle<()>)> {
+    out.send(writer::Command::AddTrack(NewTrack { title: source.name.clone(), role, format: crate::mp4file::TrackFormat })).map_err(|_| anyhow::anyhow!("the writer has stopped"))?;
+    let (tx, rx) = mpsc::channel();
+    Ok((tx, ffmpeg::spawn_aac(index, AUDIO_BITRATE, rx, out.clone())?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A source with a track of its own added while clipping (a microphone,
+    /// `VIBECLIP_MIC`) has its track in the next clip saved, from when it
+    /// was added, silent before; an app source whose app doesn't run has
+    /// none, being silent all along (issue #113). The desktop's sound keeps
+    /// its own: play something meanwhile, and into the mic. Needs an X
+    /// display, PipeWire, and ffprobe on `PATH`.
+    #[test]
+    #[ignore = "captures the screen, the desktop's sound and a microphone: cargo test -p capture a_source_added_while_clipping -- --ignored"]
+    fn a_source_added_while_clipping_has_its_own_track() {
+        use crate::sources::{AudioSource, SourceKind};
+        let live = LiveAudio::new();
+        let mut rec = LinuxRecorder::new(live.clone());
+        let mic = std::env::var("VIBECLIP_MIC").unwrap_or_else(|_| crate::audio::list_audio_devices().default_input.expect("a microphone"));
+        let desktop = AudioSource { id: "desktop".into(), name: "Desktop".into(), kind: SourceKind::Desktop { exclude_app_sources: false, leave_out: Vec::new() }, in_mix: true, own_track: true };
+        let app = AudioSource { id: "app".into(), name: "No such app".into(), kind: SourceKind::App { bundle_id: "no-such-app".into() }, in_mix: true, own_track: true };
+        let mic = AudioSource { id: "mic".into(), name: "Mic".into(), kind: SourceKind::Microphone { device: mic }, in_mix: true, own_track: true };
+        let screen = list_screens().into_iter().next().expect("a screen");
+        let dir = std::env::temp_dir().join(format!("hc-added-track-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = EncodeSettings {
+            output_dir: dir.clone(), container_ext: "mp4".into(), fps: 30, blend_samples: 1, blend_shape: Default::default(), video_bitrate_kbps: 4000,
+            size: crate::VideoSize { short_side: Some(480), ..Default::default() }, codec: crate::VideoCodec::H264, encoder: crate::EncoderMode::Software, replay_seconds: 10,
+            video: VideoSource::Screen { id: screen.id, hook: crate::GameHook { auto: false }, method: Default::default() },
+            away_screen: None, webcam: None, layers: crate::layers::main_only(), screen: Arc::new(Mutex::new(crate::ScreenPlacement::whole(crate::Framing::Fit))),
+            sources: vec![desktop.clone(), app.clone()], stream: None,
+        };
+        rec.start(Mode::ReplayBuffer, &settings).unwrap();
+        thread::sleep(Duration::from_secs(3));
+        assert!(rec.set_sources(&[desktop.clone(), app.clone(), mic.clone()]), "taken while capturing");
+        thread::sleep(Duration::from_secs(3));
+        let clip = rec.save_clip(&dir).unwrap().finish().expect("a clip");
+        rec.stop_all();
+        let probe = |entries: &str| {
+            let out = std::process::Command::new("ffprobe").args(["-v", "error", "-show_entries", entries, "-of", "csv=p=0"]).arg(&clip).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        let streams = probe("stream=codec_type,duration:stream_tags=handler_name");
+        eprintln!("clip {}:\n{streams}{}", clip.display(), probe("format_tags=comment"));
+        let titles: Vec<&str> = streams.lines().filter(|l| l.starts_with("audio")).map(|l| l.rsplit(',').next().unwrap()).collect();
+        assert_eq!(titles, ["Mix", "Desktop", "Mic"], "{streams}");
+        let durations: Vec<f64> = streams.lines().filter_map(|l| l.split(',').nth(1)?.parse().ok()).collect();
+        let (shortest, longest) = durations.iter().fold((f64::MAX, 0f64), |(a, b), d| (a.min(*d), b.max(*d)));
+        assert!(longest - shortest < 0.1, "{durations:?}");
+        assert!(probe("format_tags=comment").contains("vibe-clip:mix=1,2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Recording games and apps follows the picked program's window once
     /// it's in focus, at the window's own size, and says which it is.
@@ -1441,7 +1572,7 @@ mod tests {
         // Konsole: one program that isn't otherwise running, so closing it leaves none.
         let mut term = std::process::Command::new("konsole").args(["--separate", "-e", "sh", "-c", "while true; do date +%T.%N; sleep 0.02; done"]).spawn().expect("konsole");
         thread::sleep(Duration::from_millis(1500));
-        let video = VideoSource::Apps { ids: vec!["konsole".into()], away_when_unfocused: true, hook: crate::GameHook { auto: false, allowed: Vec::new() } };
+        let video = VideoSource::Apps { ids: vec!["konsole".into()], away_when_unfocused: true, hook: crate::GameHook { auto: false } };
         let feed = Feed::open(&video, None).unwrap();
         let t = Instant::now();
         while feed.app().is_none() && t.elapsed() < Duration::from_secs(3) {
@@ -1469,7 +1600,7 @@ mod tests {
     #[ignore = "records the screen: cargo test -p capture records_the_screen -- --ignored"]
     fn records_the_screen() {
         let screen = list_screens().into_iter().next().expect("a screen");
-        let video = VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method: Default::default() };
+        let video = VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false }, method: Default::default() };
         let dir = std::env::temp_dir().join("hc-record-test");
         let _ = std::fs::remove_dir_all(&dir);
         let settings = EncodeSettings {
@@ -1481,7 +1612,9 @@ mod tests {
             blend_shape: if std::env::var_os("VIBECLIP_SOFT").is_some() { crate::BlendShape::Soft } else { crate::BlendShape::Even },
             video_bitrate_kbps: 8000,
             size: crate::VideoSize { short_side: Some(1080), ..Default::default() },
-            use_hardware: true,
+            // VIBECLIP_CODEC=av1 for AV1, VIBECLIP_SOFTWARE=1 for the CPU's encoders.
+            codec: if std::env::var("VIBECLIP_CODEC").as_deref() == Ok("av1") { crate::VideoCodec::Av1 } else { crate::VideoCodec::H264 },
+            encoder: if std::env::var_os("VIBECLIP_SOFTWARE").is_some() { crate::EncoderMode::Software } else { crate::EncoderMode::Auto },
             replay_seconds: 5,
             video: video.clone(),
             away_screen: None,
@@ -1516,7 +1649,7 @@ mod tests {
         let file = rec.stop(Mode::Record, None).unwrap().expect("a file");
         shutdown();
         let probe = std::process::Command::new("ffprobe")
-            .args(["-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=width,height,nb_read_frames:format=duration", "-of", "csv=p=0"])
+            .args(["-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=codec_name,width,height,nb_read_frames:format=duration", "-of", "csv=p=0"])
             .arg(&file)
             .output()
             .unwrap();
@@ -1551,7 +1684,7 @@ mod tests {
         thread::sleep(Duration::from_millis(1500));
         let listed = list_windowed_apps();
         eprintln!("apps: {:?}", listed.iter().map(|d| format!("{} = {}", d.id, d.name)).collect::<Vec<_>>());
-        let video = VideoSource::Apps { ids: vec!["vkcube".into()], away_when_unfocused: true, hook: crate::GameHook { auto: false, allowed: Vec::new() } };
+        let video = VideoSource::Apps { ids: vec!["vkcube".into()], away_when_unfocused: true, hook: crate::GameHook { auto: false } };
         let feed = Feed::open(&video, None).unwrap();
         let t = Instant::now();
         while feed.app().is_none() && t.elapsed() < Duration::from_secs(3) {
@@ -1587,7 +1720,7 @@ mod tests {
     fn records_a_wlr_window() {
         let listed = list_windowed_apps();
         eprintln!("apps: {:?}", listed.iter().map(|d| format!("{} = {}", d.id, d.name)).collect::<Vec<_>>());
-        let video = VideoSource::Apps { ids: vec!["foot".into()], away_when_unfocused: true, hook: crate::GameHook { auto: false, allowed: Vec::new() } };
+        let video = VideoSource::Apps { ids: vec!["foot".into()], away_when_unfocused: true, hook: crate::GameHook { auto: false } };
         let feed = Feed::open(&video, None).unwrap();
         let t = Instant::now();
         while feed.app().is_none() && t.elapsed() < Duration::from_secs(3) {
@@ -1615,7 +1748,7 @@ mod tests {
     #[ignore = "captures the screen: cargo test -p capture screenshot_of_the_screen -- --ignored"]
     fn screenshot_of_the_screen() {
         let screen = list_screens().into_iter().next().expect("a screen");
-        let video = VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method: Default::default() };
+        let video = VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false }, method: Default::default() };
         let mut rec = LinuxRecorder::new(Arc::new(LiveAudio::default()));
         let t = Instant::now();
         let img = rec.screenshot(&video).unwrap().finish().unwrap();

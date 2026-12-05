@@ -39,7 +39,8 @@ use crate::mp4read::Index;
 
 unsafe extern "C" {
     fn hcav_load(dir: *const c_char, err: *mut c_char, errlen: c_int) -> c_int;
-    fn hcav_open(avcc: *const u8, avcc_len: c_int, threads: c_int, kind: c_int, hw: *mut c_void, err: *mut c_char, errlen: c_int) -> *mut c_void;
+    fn hcav_has_av1() -> c_int;
+    fn hcav_open(codec_id: c_int, extradata: *const u8, extradata_len: c_int, threads: c_int, kind: c_int, hw: *mut c_void, err: *mut c_char, errlen: c_int) -> *mut c_void;
     fn hcav_vaapi_open(node: *const c_char, err: *mut c_char, errlen: c_int) -> *mut c_void;
     fn hcav_vaapi_close(device: *mut c_void);
     fn hcav_vaapi_vendor(device: *mut c_void, out: *mut c_char, len: c_int);
@@ -79,6 +80,11 @@ const BLOCK: usize = 4 << 20;
 /// Decoding threads for playback: more decode faster, but each adds a frame
 /// between a frame going in and coming out (a jump waits for those).
 const THREADS: c_int = 6;
+
+pub(crate) fn av1_decode_available() -> bool {
+    static AVAIL: OnceLock<bool> = OnceLock::new();
+    *AVAIL.get_or_init(|| load().is_ok() && unsafe { hcav_has_av1() != 0 })
+}
 
 /// How decoded frames come out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +145,9 @@ pub struct Card {
     way: Way,
     /// Frames made small on the card (`Output::Rgba`), made when first asked.
     shrink: OnceLock<wgpu::ComputePipeline>,
+    /// Whether it decodes AV1 ([`Card::decodes_av1`]), found out when the
+    /// first AV1 clip opens on it.
+    av1: OnceLock<bool>,
 }
 
 /// How a card decodes.
@@ -253,7 +262,7 @@ impl Card {
     /// Through NVIDIA's decoder, where the card is NVIDIA's.
     fn nvidia(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Arc<Self>> {
         let uuid = super::gpu::uuid_of(device).context("not on Vulkan")?;
-        let card = Arc::new(Self { device: device.clone(), queue: queue.clone(), way: Way::Nvidia(Cuda::on(uuid)?), shrink: OnceLock::new() });
+        let card = Arc::new(Self { device: device.clone(), queue: queue.clone(), way: Way::Nvidia(Cuda::on(uuid)?), shrink: OnceLock::new(), av1: OnceLock::new() });
         // A buffer shared and taken in once, to know it works.
         Slot::new(&card, 1 << 16).context("the card's memory can't be shared with CUDA")?;
         Ok(card)
@@ -268,7 +277,44 @@ impl Card {
         if nvidia_va(&va) && std::env::var("VIBECLIP_DECODE").as_deref() != Ok("vaapi") {
             bail!("NVIDIA's VA-API driver hands frames over before they're finished ({})", va.vendor);
         }
-        Ok(Arc::new(Self { device: device.clone(), queue: queue.clone(), way: Way::Vaapi(va, importer), shrink: OnceLock::new() }))
+        Ok(Arc::new(Self { device: device.clone(), queue: queue.clone(), way: Way::Vaapi(va, importer), shrink: OnceLock::new(), av1: OnceLock::new() }))
+    }
+
+    /// Whether the card decodes AV1, found out the first time it's asked
+    /// ([`Self::check_av1`]). libavcodec's AV1 decoder opens on a card
+    /// without AV1 just the same, then fails every frame: what isn't
+    /// decoded on the card is decoded on the CPU (dav1d).
+    fn decodes_av1(self: &Arc<Self>) -> bool {
+        *self.av1.get_or_init(|| match self.check_av1() {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("decoding: AV1 on the CPU, not the card ({e:#})");
+                false
+            }
+        })
+    }
+
+    /// A short AV1 clip (640×360, 12 frames, two keyframes) decoded on the
+    /// card: every frame comes out, and stays on the card.
+    fn check_av1(self: &Arc<Self>) -> Result<()> {
+        const CLIP: &[u8] = include_bytes!("check_av1.mp4");
+        const FRAMES: usize = 12;
+        // In memory, opened by its path (`/proc/self/fd/…`), as `check`'s.
+        // SAFETY: a name; the fd is ours.
+        let fd = unsafe { libc::memfd_create(c"vibe-clip-check-av1".as_ptr(), libc::MFD_CLOEXEC) };
+        ensure!(fd >= 0, "no memory file for the check: {}", std::io::Error::last_os_error());
+        // SAFETY: a new fd, ours.
+        let mut file = File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        std::io::Write::write_all(&mut file, CLIP)?;
+        let path = std::path::PathBuf::from(format!("/proc/self/fd/{fd}"));
+        let mut dec = Decoder::open_unchecked(&path, Output::Screen, 1, Some((self, FRAMES)))?;
+        let mut n = 0;
+        while let Some(p) = dec.next()? {
+            ensure!(matches!(p.gpu, Some(Surface { nv12: Nv12::Card(_), .. })), "frame {n} didn't stay on the card");
+            n += 1;
+        }
+        ensure!(n == FRAMES, "{n} frames of {FRAMES} came out");
+        Ok(())
     }
 
     /// A short clip (1080p, B-frames, two keyframes) decoded on the card and
@@ -800,6 +846,20 @@ impl Decoder {
     }
 
     fn open_with(path: &Path, output: Output, threads: c_int, card: Option<(&Arc<Card>, usize)>) -> Result<Self> {
+        let dec = Self::open_unchecked(path, output, threads, card)?;
+        // An AV1 clip on a card that doesn't decode AV1: refused, and the
+        // caller decodes it on the CPU instead, as when a card won't open.
+        if let Some((card, _)) = card
+            && matches!(dec.index.codec, crate::mp4read::TrackCodec::Av1 { .. })
+            && !card.decodes_av1()
+        {
+            bail!("the card doesn't decode AV1");
+        }
+        Ok(dec)
+    }
+
+    /// [`Self::open_with`], whatever the clip and the card.
+    fn open_unchecked(path: &Path, output: Output, threads: c_int, card: Option<(&Arc<Card>, usize)>) -> Result<Self> {
         load()?;
         let index = Index::read(path)?;
         ensure!(!index.samples.is_empty(), "no video frames");
@@ -824,9 +884,13 @@ impl Decoder {
             Some(Way::Nvidia(cuda)) => (ON_CUDA, unsafe { hccu_context(cuda.0) }),
             Some(Way::Vaapi(va, _)) => (ON_VAAPI, va.raw),
         };
+        let (codec_id, extra) = match &index.codec {
+            crate::mp4read::TrackCodec::H264 { avcc, .. } => (0 as c_int, avcc.as_slice()),
+            crate::mp4read::TrackCodec::Av1 { av1c } => (1 as c_int, av1c.as_slice()),
+        };
         // SAFETY: the setup bytes and the error buffer are valid for the
         // call; the card's device outlives the decoder (its pool holds it).
-        let dec = unsafe { hcav_open(index.avcc.as_ptr(), index.avcc.len() as c_int, threads, kind, hw, err.as_mut_ptr(), err.len() as c_int) };
+        let dec = unsafe { hcav_open(codec_id, extra.as_ptr(), extra.len() as c_int, threads, kind, hw, err.as_mut_ptr(), err.len() as c_int) };
         ensure!(!dec.is_null(), "{}", text(&err));
         // Frames span about one interval; the caller usually knows the rate better.
         let fps = {
@@ -1189,12 +1253,23 @@ impl Decoder {
             self.block_at = start;
         }
         let at = (start - self.block_at) as usize;
-        let data = self.block[at..at + s.size as usize].as_ptr();
+        let raw = &self.block[at..at + s.size as usize];
+        let combined = match (&self.index.codec, s.key) {
+            (crate::mp4read::TrackCodec::Av1 { av1c }, true) if !crate::av1::has_sequence_header(raw) => {
+                let seq = crate::av1::av1c_config_obus(av1c);
+                (!seq.is_empty()).then(|| [seq, raw].concat())
+            }
+            _ => None,
+        };
+        let (data, len) = match &combined {
+            Some(buf) => (buf.as_ptr(), buf.len() as c_int),
+            None => (self.block[at..at + s.size as usize].as_ptr(), s.size as c_int),
+        };
         loop {
             let mut code = 0;
-            // SAFETY: `data` points at the sample's bytes in `block`, which
-            // nothing changes until this returns.
-            match unsafe { hcav_send(self.dec, data, s.size as c_int, s.pts, s.key as c_int, &mut code) } {
+            // SAFETY: `data` points at the sample's bytes (`combined` or
+            // `block`), which nothing changes until this returns.
+            match unsafe { hcav_send(self.dec, data, len, s.pts, s.key as c_int, &mut code) } {
                 SENT => return Ok(()),
                 // Full: take frames out, then again.
                 AGAIN => self.collect()?,
@@ -1244,7 +1319,7 @@ pub(crate) fn decode_h264(avcc: &[u8], frames: &[(&[u8], i64, bool)], (w, h): (u
     load()?;
     let mut err = [0 as c_char; 512];
     // SAFETY: the setup bytes and the error buffer are valid for the call.
-    let dec = unsafe { hcav_open(avcc.as_ptr(), avcc.len() as c_int, 1, ON_CPU, std::ptr::null_mut(), err.as_mut_ptr(), err.len() as c_int) };
+    let dec = unsafe { hcav_open(0 as c_int, avcc.as_ptr(), avcc.len() as c_int, 1, ON_CPU, std::ptr::null_mut(), err.as_mut_ptr(), err.len() as c_int) };
     ensure!(!dec.is_null(), "{}", text(&err));
     struct Open(*mut c_void);
     impl Drop for Open {
@@ -1473,9 +1548,11 @@ mod tests {
     }
 
     /// Frames decoded on the card, into the renderer's buffers, are the CPU
-    /// decoder's to the byte (H.264 decodes exactly), wherever they're
-    /// asked for: reading on, jumps back and ahead, the last. A clip with
-    /// B-frames, its height not a whole number of macroblocks.
+    /// decoder's to the byte (H.264 and AV1 decode exactly), wherever
+    /// they're asked for: reading on, jumps back and ahead, the last. An
+    /// H.264 clip with B-frames, its height not a whole number of
+    /// macroblocks; and an AV1 one (SVT-AV1's, where ffmpeg has it), on a
+    /// card that decodes AV1.
     #[test]
     #[ignore = "needs a card that decodes: cargo test -p capture card_frames -- --ignored (VIBECLIP_DECODE=vaapi for VA-API)"]
     fn card_frames_match_the_cpus() {
@@ -1495,33 +1572,48 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("hc-card-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let clip = dir.join("clip.mp4");
-        let made = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=3"])
-            .args(["-c:v", "libx264", "-g", "30", "-bf", "2", "-pix_fmt", "yuv420p"])
-            .arg(&clip)
-            .status()
-            .unwrap();
-        assert!(made.success());
-        let mut on_card = Decoder::open_card(&clip, &card).unwrap();
-        let mut on_cpu = Decoder::open(&clip, Output::Screen).unwrap();
-        eprintln!("decoding with {}", on_card.way());
-        on_card.set_fps(30.0);
-        on_cpu.set_fps(30.0);
-        let size = (640, 360);
-        let check = |a: Option<Picture>, b: Option<Picture>, n: u64| {
-            let (a, b) = (a.unwrap_or_else(|| panic!("no frame {n} on the card")), b.unwrap_or_else(|| panic!("no frame {n}")));
-            assert_eq!((a.index, b.index), (n, n));
-            let Nv12::Card(f) = &a.gpu.as_ref().unwrap().nv12 else { panic!("frame {n} isn't on the card") };
-            let (got, want) = (read_back(&device, &queue, f, size), b.gpu.as_ref().unwrap().nv12.memory().unwrap().to_vec());
-            let off = got.iter().zip(&want).filter(|(a, b)| a != b).count();
-            assert!(off == 0, "frame {n}: {off} bytes differ");
-        };
-        for n in [45, 46, 47, 10, 75, 89, 0] {
-            let (a, b) = if n == 46 || n == 47 { (on_card.next().unwrap(), on_cpu.next().unwrap()) } else { (on_card.frame(n).unwrap(), on_cpu.frame(n).unwrap()) };
-            check(a, b, n);
+        let encoders: [(&str, &[&str]); 2] = [("H.264", &["-c:v", "libx264", "-bf", "2"]), ("AV1", &["-c:v", "libsvtav1", "-preset", "10"])];
+        for (codec, encoder) in encoders {
+            let clip = dir.join(format!("clip-{codec}.mp4"));
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=3"])
+                .args(encoder)
+                .args(["-g", "30", "-pix_fmt", "yuv420p"])
+                .arg(&clip)
+                .status()
+                .unwrap();
+            if codec == "AV1" && !made.success() {
+                eprintln!("AV1: no SVT-AV1 in this ffmpeg, not checked");
+                continue;
+            }
+            assert!(made.success());
+            let mut on_card = match Decoder::open_card(&clip, &card) {
+                Err(e) if codec == "AV1" => {
+                    eprintln!("AV1: not on this card ({e:#}), not checked");
+                    continue;
+                }
+                d => d.unwrap(),
+            };
+            let mut on_cpu = Decoder::open(&clip, Output::Screen).unwrap();
+            eprintln!("{codec}: decoding with {}", on_card.way());
+            on_card.set_fps(30.0);
+            on_cpu.set_fps(30.0);
+            let size = (640, 360);
+            let check = |a: Option<Picture>, b: Option<Picture>, n: u64| {
+                let (a, b) = (a.unwrap_or_else(|| panic!("{codec}: no frame {n} on the card")), b.unwrap_or_else(|| panic!("{codec}: no frame {n}")));
+                assert_eq!((a.index, b.index), (n, n));
+                let Nv12::Card(f) = &a.gpu.as_ref().unwrap().nv12 else { panic!("{codec}: frame {n} isn't on the card") };
+                let (got, want) = (read_back(&device, &queue, f, size), b.gpu.as_ref().unwrap().nv12.memory().unwrap().to_vec());
+                let off = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                assert!(off == 0, "{codec}: frame {n}: {off} bytes differ");
+            };
+            for n in [45, 46, 47, 10, 75, 89, 0] {
+                let (a, b) = if n == 46 || n == 47 { (on_card.next().unwrap(), on_cpu.next().unwrap()) } else { (on_card.frame(n).unwrap(), on_cpu.frame(n).unwrap()) };
+                check(a, b, n);
+            }
+            assert!(on_card.next().unwrap().is_some_and(|p| p.index == 1));
+            eprintln!("{codec}: the card's frames are the CPU's");
         }
-        assert!(on_card.next().unwrap().is_some_and(|p| p.index == 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

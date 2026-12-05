@@ -7,7 +7,7 @@ Vibe Clip tells them what it's doing as it changes.
 
 HasteClip's [Stream Deck plugin](https://github.com/hasteclip/hasteclip-streamdeck)
 works this way, but it's made for HasteClip and knocks on HasteClip's port
-(52131), not Vibe Clip's. Anything else can use it too (Touch Portal,
+(52141), not Vibe Clip's. Anything else can use it too (Touch Portal,
 Bitfocus Companion, a script).
 
 The code is `crates/app/src/control.rs`.
@@ -22,15 +22,16 @@ The code is `crates/app/src/control.rs`.
    seconds:
 
    ```json
-   {"hello":1,"client":"My controller"}
+   {"hello":2,"client":"My controller"}
    ```
 
-   `hello` is the protocol version you speak (1). `client` is optional: a
-   name for your app.
-4. Vibe Clip says hello back with its own version, then sends its state:
+   `hello` is the protocol version you speak (2, see [Versions](#versions)).
+   `client` is optional: a name for your app.
+4. Vibe Clip says hello back with its own protocol version and its version,
+   then sends its state:
 
    ```json
-   {"hello":1,"app":"Vibe Clip","version":"0.14.0"}
+   {"hello":2,"app":"Vibe Clip","version":"0.14.0"}
    {"state":{"clipping":true,"recording":false,...}}
    ```
 
@@ -52,7 +53,7 @@ because the time changes.
 | `streaming` | bool | Live. |
 | `recording_secs` | number | Whole seconds since the recording started. Only there while recording. |
 | `stream_secs` | number | Whole seconds since going live. Only there while live. |
-| `clip_secs` | number | How far back a clip reaches. |
+| `clip_secs` | number | How far back a clip reaches: everything the replay buffer keeps (Clip length in Settings). A clip asked for with a longer `secs` is this long. |
 | `can_screenshot` | bool | Screenshots work on this system. |
 | `can_stream` | bool | Streaming works on this system. |
 | `scene` | number | The id of the scene shown. |
@@ -102,7 +103,7 @@ see it.
 
 | Request | What it does |
 |---|---|
-| `{"do":"save_clip"}` | Saves a clip while clipping. While recording, it also marks the moment (and only marks it when clipping is off), as the Save clip shortcut does. |
+| `{"do":"save_clip"}` | Saves a clip while clipping. While recording, it also marks the moment (and only marks it when clipping is off), as the Save clip shortcut does. Add `"secs":30` to save only the last 30 seconds; more than `clip_secs` (or right after clipping started, more than it has yet) saves everything there is, as left out or `0` does. A Vibe Clip whose hello says 1 (before 2.2) ignores `secs` and saves everything. |
 | `{"do":"screenshot"}` | Takes a screenshot. |
 | `{"do":"mark"}` | Marks the moment in the recording. |
 | `{"do":"clipping"}` | Starts or stops clipping. Add `"on":true` or `"on":false` to only start or only stop. |
@@ -122,9 +123,17 @@ a game covers its window.
 
 ## Versions
 
-This is version 1. New fields and requests may be added without a new
+This is version 2. New fields and requests may be added without a new
 version, so ignore what you don't know. A request Vibe Clip doesn't know is
-answered with `"ok":false` and `"why":"Not understood"`.
+answered with `"ok":false` and `"why":"Not understood"`. When an older
+Vibe Clip would quietly ignore something new, the version goes up instead, so
+a client can tell from Vibe Clip's hello. A client of an older version is
+still answered.
+
+| Version | Vibe Clip | What's new |
+|---|---|---|
+| 1 | Before 2.2 | Everything here but `save_clip`'s `secs`. |
+| 2 | 2.2 | `save_clip` saves the last `secs` asked for. Version 1 ignores `secs` and saves everything. |
 
 ## Trying it
 
@@ -134,7 +143,7 @@ From Python:
 import json, socket
 
 s = socket.create_connection(("127.0.0.1", 52141))
-s.sendall(b'ctrl{"hello":1,"client":"example"}\n')
+s.sendall(b'ctrl{"hello":2,"client":"example"}\n')
 lines = s.makefile()
 print(lines.readline())  # Vibe Clip's hello
 print(lines.readline())  # its state

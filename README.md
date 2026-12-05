@@ -22,10 +22,11 @@ Changed by phsrp, starting 9 November 2026 (every change is in this repository's
 
 Misc:
 - Removed saving clips by voice.
-- Removed share links (they upload to HasteClip's own server).
+- Removed share links, cloud storage and accounts (they use HasteClip's own server).
+- No "Star HasteClip" card, and tray state colours on Vibe Clip's own icon.
 - Discord activity shows Vibe Clip, through its own Discord application.
 
-Kept up to date with HasteClip: last merged HasteClip 0.8.0 (scenes, presets, image, text, video and web page sources, going live).
+Kept up to date with HasteClip: last merged HasteClip 0.10.0 (AV1 recording, importing clips from other apps, more Save clip shortcuts, game capture per source, a Window source's own sound, tray state colours).
 
 
 ## Building from source

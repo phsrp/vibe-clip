@@ -14,6 +14,13 @@
 //!
 //! The hook doesn't draw the cursor (OBS draws it itself), so neither does
 //! this; [`super::cursor`] puts it on.
+//!
+//! Anti-cheat software lets OBS's hook in by its signature, so a game with
+//! anti-cheat is hooked like any other. Not one that doesn't allow it
+//! ([`NOT_ALLOWED`]), nor one it can't get into: one that keeps other
+//! programs out of its process, runs as administrator while we don't, or
+//! kept the hook out each time it was tried (see `HookFailures`). Which
+//! anti-cheat a game uses (`anticheat.rs`) only goes into saying why.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +42,7 @@ use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_REA
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetWindowThreadProcessId};
 use windows::core::PCWSTR;
 
-use super::d3d::{Gpu, Latest};
+use super::d3d::{CaptureRate, Gpu, Latest};
 use super::quad::{Placement, Quad, fit_within};
 
 /// The hook's files, next to the app (`game-hook\`), or in `target\game-hook`
@@ -56,19 +63,71 @@ pub fn available() -> bool {
     files().is_some()
 }
 
-/// Games known to need the hook, none with anti-cheat: Windows' capture
-/// records osu! stable in fullscreen as one frozen frame, and loses the
-/// cursor in Geometry Dash.
+/// Games known to need the hook: Windows' capture records osu! stable in
+/// fullscreen as one frozen frame, and loses the cursor in Geometry Dash.
 const NEEDS_HOOK: &[&str] = &["osu!.exe", "GeometryDash.exe"];
 
+/// Games that don't allow the hook, by executable: never hooked, even where
+/// it's needed. Counter-Strike 2's Trusted Mode lets nothing else into the
+/// game, and Valve says software that tries during a match can disconnect
+/// you from it, with a cooldown that can't be lifted (CS:GO had the same
+/// mode). Roblox's anti-cheat has kept OBS's hook out since 2023, and
+/// Bungie says Destiny 2 doesn't support it.
+const NOT_ALLOWED: &[&str] = &["cs2.exe", "csgo.exe", "RobloxPlayerBeta.exe", "destiny2.exe"];
+
+/// Whether game `exe` doesn't allow the hook (see [`NOT_ALLOWED`]).
+fn not_allowed(exe: &str) -> bool {
+    NOT_ALLOWED.iter().any(|n| n.eq_ignore_ascii_case(exe))
+}
+
+/// Why the hook can't be used on the game `window` is of, which keeps it
+/// out: its anti-cheat, named where it can be told.
+pub(crate) fn kept_out(window: HWND) -> crate::HookBlocked {
+    crate::HookBlocked::KeptOut { anticheat: super::system::window_app_path(window).and_then(|p| super::anticheat::anticheat(&p)) }
+}
+
 /// How to capture a game's window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Plan {
+    /// The hook, from the start: a game known to need it.
     Hook,
     /// Windows' capture (or Desktop Duplication), switching to the hook if
     /// the game's pictures stop reaching it.
     Watch,
+    /// Windows' capture (or Desktop Duplication): the hook can't be used on
+    /// this game (`why`). Its pictures are watched as `Watch`'s are, so a
+    /// game that needs the hook (`needed`: known to, or they stop) is said
+    /// to (see [`crate::game_capture_now`]).
+    Blocked { why: crate::HookBlocked, needed: bool },
+    /// Windows' capture (or Desktop Duplication): game capture is off, or
+    /// its files aren't there.
     Wgc,
+}
+
+impl Plan {
+    /// Whether the game's pictures are watched for stopping (exclusive
+    /// fullscreen): to hook it, or to say why it can't be.
+    pub(crate) fn watches(&self) -> bool {
+        matches!(self, Plan::Watch | Plan::Blocked { .. })
+    }
+
+    /// Why the hook can't be used on this game, if it can't.
+    pub(crate) fn blocked(&self) -> Option<crate::HookBlocked> {
+        match self {
+            Plan::Blocked { why, .. } => Some(why.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether the hook's for this game: it's known to need it, or it's
+    /// watched and its pictures stopped reaching the capture (`unseen`).
+    pub(crate) fn hooks(&self, unseen: bool) -> bool {
+        match self {
+            Plan::Hook => true,
+            Plan::Watch => unseen,
+            Plan::Blocked { .. } | Plan::Wgc => false,
+        }
+    }
 }
 
 /// How to capture `exe`'s window (see [`crate::GameHook`]), and why, for the
@@ -82,17 +141,27 @@ pub(crate) fn plan(exe: &str, window: HWND, settings: &crate::GameHook) -> (Plan
         return (Plan::Hook, "forced (VIBECLIP_FORCE_HOOK)".into());
     }
     if !settings.auto {
-        return (Plan::Wgc, "the hook is off".into());
+        return (Plan::Wgc, "game capture is off".into());
     }
-    let allowed = settings.allowed.iter().any(|a| a.eq_ignore_ascii_case(exe));
-    let anticheat = super::system::window_app_path(window).and_then(|p| super::anticheat::anticheat(&p));
-    if let Some(ac) = anticheat.filter(|_| !allowed) {
-        return (Plan::Wgc, format!("uses {ac}"));
+    let needed = NEEDS_HOOK.iter().any(|n| n.eq_ignore_ascii_case(exe));
+    let blocked = |why| Plan::Blocked { why, needed };
+    if not_allowed(exe) {
+        return (blocked(crate::HookBlocked::NotAllowed), "the game doesn't allow game capture".into());
     }
-    if NEEDS_HOOK.iter().any(|n| n.eq_ignore_ascii_case(exe)) {
+    // Opening the game's process is the hook's first step: a game that keeps
+    // every other program out of it can't have the hook.
+    let pid = super::system::window_pid(window);
+    if !super::system::can_open(pid) {
+        return (blocked(kept_out(window)), "it keeps other programs out of its process, as anti-cheat does".into());
+    }
+    // Windows keeps a program's hooks out of programs running above it.
+    if super::system::runs_elevated(pid) == Some(true) && !super::system::elevated() {
+        return (blocked(crate::HookBlocked::Administrator), "it runs as administrator, and Vibe Clip doesn't".into());
+    }
+    if needed {
         return (Plan::Hook, "a game that needs it".into());
     }
-    (Plan::Watch, "no anti-cheat found; hooked if it turns out to be exclusive fullscreen".into())
+    (Plan::Watch, "hooked if it turns out to be exclusive fullscreen".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -153,22 +222,38 @@ struct ShmemData {
 
 /// Where to hook D3D9 and DXGI in this Windows' system DLLs, as OBS's
 /// `get-graphics-offsets32/64.exe` say (they change with Windows updates, so
-/// asked once a run). OpenGL needs none.
+/// asked once a run, for 32- and 64-bit games each). OpenGL needs none.
+///
+/// The tool takes a while (here the 64-bit one half a second, the 32-bit one
+/// that osu! stable needs 1-3 s), and the hook can't be told to start till
+/// it has answered. So it's asked once: a capture that needs the answer
+/// while it's being asked waits for it rather than asking again. (Two
+/// sources starting on one game each ran the tool at once, and the one whose
+/// run was slower had its picture seconds after the other's.)
 fn offsets(is64: bool) -> GraphicsOffsets {
-    static CACHE: OnceLock<Mutex<[Option<GraphicsOffsets>; 2]>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(known) = cache.lock().unwrap()[is64 as usize] {
-        return known;
+    *OFFSETS[is64 as usize].get_or_init(|| {
+        files()
+            .and_then(|dir| {
+                let exe = dir.join(if is64 { "get-graphics-offsets64.exe" } else { "get-graphics-offsets32.exe" });
+                let out = crate::win::system::hidden_command(&exe).output().ok()?;
+                Some(parse_offsets(&String::from_utf8_lossy(&out.stdout)))
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// [`offsets`], once known, for 32-bit games and 64-bit ones.
+static OFFSETS: [OnceLock<GraphicsOffsets>; 2] = [OnceLock::new(), OnceLock::new()];
+
+/// Start asking for [`offsets`] in the background, unless they're known:
+/// asked while the hook loads into the game, they're there (or nearer) by
+/// the time it's ready for them.
+fn offsets_ahead(is64: bool) {
+    if OFFSETS[is64 as usize].get().is_none() {
+        let _ = thread::Builder::new().name("graphics offsets".into()).spawn(move || {
+            offsets(is64);
+        });
     }
-    let found = files()
-        .and_then(|dir| {
-            let exe = dir.join(if is64 { "get-graphics-offsets64.exe" } else { "get-graphics-offsets32.exe" });
-            let out = crate::win::system::hidden_command(&exe).output().ok()?;
-            Some(parse_offsets(&String::from_utf8_lossy(&out.stdout)))
-        })
-        .unwrap_or_default();
-    cache.lock().unwrap()[is64 as usize] = Some(found);
-    found
 }
 
 /// get-graphics-offsets' output: `[section]` then `key=0x…` lines.
@@ -267,12 +352,39 @@ impl Drop for View {
 pub(crate) struct HookCapture {
     stop: Arc<AtomicBool>,
     /// Over: the game closed, or the hook failed (why).
-    ended: Arc<Mutex<Option<String>>>,
+    ended: Arc<Mutex<Option<Ended>>>,
     thread: Option<JoinHandle<()>>,
 }
 
+/// Why a hook capture is over (see [`HookCapture::ended`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Ended {
+    pub(crate) why: String,
+    /// The hook never got into the game, and trying again soon won't
+    /// change that (see [`KeptOut`]).
+    pub(crate) kept_out: bool,
+}
+
+/// The hook didn't get into the game though it had every chance: its helper
+/// failed, or the game took messages all along (the hook loads at the next
+/// one) and the hook still never came up. Something keeps it out
+/// (anti-cheat), and each try is another knock: OBS's endless tries froze
+/// Vanguard's games while it turned the hook away. Unlike a game still
+/// loading, too busy to take the hook in time (issue #46), which is worth
+/// trying again.
+#[derive(Debug)]
+struct KeptOut(String);
+
+impl std::fmt::Display for KeptOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for KeptOut {}
+
 impl HookCapture {
-    pub(crate) fn start(gpu: &Gpu, window: HWND, latest: &Arc<Latest>, fps: u32) -> Result<Self> {
+    pub(crate) fn start(gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureRate) -> Result<Self> {
         let dir = files().context("the game capture hook's files aren't there")?.to_path_buf();
         let stop = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(Mutex::new(None));
@@ -283,21 +395,21 @@ impl HookCapture {
             // picture late, and it can land in the frame after its own.
             super::system::multimedia_thread("Capture");
             let window = window;
-            let result = run(&dir, &gpu, window.0, &latest, fps, &stop2);
-            let reason = match result {
-                Ok(()) => "stopped".to_owned(),
+            let result = run(&dir, &gpu, window.0, &latest, rate, &stop2);
+            let end = match result {
+                Ok(()) => Ended { why: "stopped".to_owned(), kept_out: false },
                 Err(e) => {
                     eprintln!("game hook: {e:#}");
-                    format!("{e:#}")
+                    Ended { why: format!("{e:#}"), kept_out: e.downcast_ref::<KeptOut>().is_some() }
                 }
             };
-            *ended2.lock().unwrap() = Some(reason);
+            *ended2.lock().unwrap() = Some(end);
         })?;
         Ok(Self { stop, ended, thread: Some(thread) })
     }
 
     /// The capture is over (the game closed, or the hook failed): why.
-    pub(crate) fn ended(&self) -> Option<String> {
+    pub(crate) fn ended(&self) -> Option<Ended> {
         self.ended.lock().unwrap().clone()
     }
 }
@@ -316,7 +428,13 @@ impl Drop for HookCapture {
 /// frame. (A guess; OBS retries forever.)
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, fps: u32, stop: &AtomicBool) -> Result<()> {
+/// While the hook's helper nudges the game (OBS's: 4 s), how often to ask
+/// whether the game takes messages, and how long it gets to: a game that
+/// doesn't is busy, and the hook can't load in it yet.
+const ASK_EVERY: Duration = Duration::from_millis(500);
+const ASK_WITHIN: Duration = Duration::from_millis(250);
+
+fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, rate: CaptureRate, stop: &AtomicBool) -> Result<()> {
     super::system::com_init();
     // The cursor's position and the window's size in physical pixels.
     unsafe {
@@ -333,6 +451,9 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, fps: u32, stop
         unsafe { IsWow64Process(process.0, &mut wow) }.context("can't tell whether the game is 32- or 64-bit")?;
         !wow.as_bool()
     };
+    // Where the hook goes in the system's graphics DLLs: asked while it
+    // loads, not after (see `offsets`).
+    offsets_ahead(is64);
 
     // While this mutex exists the hook keeps capturing; it checks every few
     // seconds and stops by itself once it's gone (we closed, or crashed).
@@ -355,8 +476,13 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, fps: u32, stop
 
     // The hook's objects appear once it's loaded. The helper keeps nudging the
     // game's window thread for a few seconds after (to be sure); no need to
-    // wait for it, only to hear if it failed.
+    // wait for it, only to hear if it failed. Meanwhile, whether the game
+    // takes messages: the hook loads at the next one it takes, so one that
+    // took them all along and still has no hook was kept out (`KeptOut`).
     let deadline = Instant::now() + START_TIMEOUT;
+    let injected = helper.is_some();
+    let mut busy = false;
+    let mut ask_at = Instant::now();
     let (mutexes, info) = loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -364,11 +490,16 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, fps: u32, stop
         if let Some(status) = helper.as_mut().and_then(|h| h.try_wait().ok().flatten()) {
             helper = None;
             if status.code() != Some(0) {
-                // inject-library.h: -1 OpenProcess, -2…-4 memory, -5 thread,
-                // -6 the hook's entry point, -7 SetWindowsHookEx, -8 the
-                // window thread never ran it; else a Windows error code.
-                bail!("the hook couldn't be loaded into the game (its helper said {:?})", status.code());
+                // inject-library.h: -1 the injection failed, -2 bad
+                // arguments, -3 the game's process couldn't be opened, -4 the
+                // helper couldn't load the hook itself; else a Windows error
+                // code (5: access denied, a game above us).
+                return Err(KeptOut(format!("the hook couldn't be loaded into the game (its helper said {:?})", status.code())).into());
             }
+        }
+        if helper.is_some() && Instant::now() >= ask_at {
+            ask_at = Instant::now() + ASK_EVERY;
+            busy |= !super::system::responding(window, ASK_WITHIN);
         }
         let found = (|| {
             let m1 = open_mutex(&format!("CaptureHook_TextureMutex1{pid}"))?;
@@ -384,24 +515,26 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, fps: u32, stop
             if let Some(mut h) = helper {
                 let _ = h.kill();
             }
-            bail!("the hook didn't load in the game (anti-cheat, or the game runs as administrator?)");
+            if injected && !busy {
+                return Err(KeptOut("the hook didn't load in the game, though the game took messages all along (its anti-cheat keeps it out?)".into()).into());
+            }
+            bail!("the hook didn't load in the game{}", if busy { ", which was too busy to take it (still loading?)" } else { "" });
         }
         thread::sleep(Duration::from_millis(50));
     };
     let hook_info = info.ptr::<HookInfo>();
+    // Without blending, copy at up to four times the frame rate as before;
+    // with blending, scale more gently (~1.7x the look rate, capped at 1200/s,
+    // never under one per look) so high blend rates don't force the game's
+    // hook to copy every frame.
+    let interval = (1_000_000_000.0 / rate.hook_copies_per_second()) as u64;
     unsafe {
         (*hook_info).offsets = offsets(is64);
         (*hook_info).capture_overlay = false;
         (*hook_info).force_shmem = false;
         (*hook_info).unused_use_scale = false;
         (*hook_info).allow_srgb_alias = true;
-        // Copy at most four times per look (`fps` is looks a second): copying
-        // every frame of a game running at thousands of fps would cost it.
-        // Twice (as OBS does) left a game at twice the rate right on the
-        // limit, where its timing noise decides which pictures get copied:
-        // a 600 fps game recorded at 300 came out in steps of 1 and 3
-        // pictures as well as 2.
-        (*hook_info).frame_interval = 1_000_000_000 / (4 * fps.max(1) as u64);
+        (*hook_info).frame_interval = interval;
     }
     let event = |name: &str| open_event(&format!("{name}{pid}")).with_context(|| format!("the hook has no {name} event"));
     let (hook_stop, hook_init, hook_exit) = (event("CaptureHook_Stop")?, event("CaptureHook_Initialize")?, event("CaptureHook_Exit")?);
@@ -414,18 +547,24 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, fps: u32, stop
     let mut noticed = None;
     // Already capturing for someone else (a preview closing as a recording
     // starts, or OBS): its picture, until the hook starts over.
-    let mut source: Option<Source> = opened.and_then(|_| Source::open(gpu, unsafe { &*hook_info }, window).ok());
+    let mut source: Option<Source> = opened.and_then(|_| Source::open(gpu, unsafe { &*hook_info }, window).ok().flatten());
     if let Some(s) = &source {
         eprintln!("game hook: capturing {}×{} ({}), already running", s.cx, s.cy, s.kind());
     }
-    // Nothing yet a few seconds in (a hook that stopped capturing, and
-    // wasn't asked to start again): asking it to stop makes it start over.
+    // Nothing yet a few seconds in, from a hook that has a picture this
+    // couldn't open: asking it to stop makes it start over. (Not one that's
+    // still coming up, slow to hook OpenGL (3-7 s seen here): it'd keep the
+    // stop and let go of its first picture for it.)
     let mut nudged = false;
+    // The picture (its number) the hook was last asked to start over from
+    // because the window it copies from was gone (see `Source::orphaned`):
+    // asked once.
+    let mut restarted: Option<u32> = None;
     let quad = Quad::new(gpu)?;
     let target = super::quad::target_view(gpu, &latest.texture)?;
     let mut cursor = super::cursor::CursorLayer::new();
-    let every = Duration::from_secs_f64(1.0 / reads_per_second(fps));
-    let mut changes = super::changes::Changes::new(gpu, latest.width, latest.height, 1.0 / (2.0 * fps.max(1) as f64))?;
+    let every = Duration::from_secs_f64(1.0 / reads_per_second(rate));
+    let mut changes = super::changes::Changes::new(gpu, latest.width, latest.height, 1.0 / (2.0 * rate.looks_per_second().max(1) as f64))?;
     let mut next = Instant::now();
     let result = loop {
         if stop.load(Ordering::Relaxed) {
@@ -434,24 +573,48 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, fps: u32, stop
         if process.signalled() || hook_exit.signalled() {
             break Ok(());
         }
+        // The game made the window it draws in anew (a video restart, a map
+        // change): the hook is still on the old one, which no picture will
+        // come from again (see `Source::orphaned`). Asked to stop, it lets go
+        // of it at the game's next frame and starts over on the window that
+        // frame is drawn in, a new picture this capture opens, or the one
+        // that follows the game to its new window does. Whatever else keeps
+        // it going too: it's as stuck for them.
+        if let Some(s) = &source
+            && restarted != Some(s.number)
+            && s.orphaned(pid)
+        {
+            eprintln!("game hook: the window it copied the game from is gone (the game made it anew, as on a video restart, or is closing); starting it over on the window the game draws in now");
+            restarted = Some(s.number);
+            let _ = unsafe { SetEvent(hook_stop.0) };
+        }
         if !super::system::window_alive(window) {
             break Ok(());
         }
+        keep_pace(hook_info, interval);
         // A new picture to copy from: the first, or the hook started over
         // (the game resized or reset its graphics, or a capturer asked).
         let number = picture_number(hook_info).filter(|n| opened != Some(*n));
         if number.is_some() && number == noticed {
             opened = number;
-            source = None;
             match Source::open(gpu, unsafe { &*hook_info }, window) {
-                Ok(s) => {
+                Ok(Some(s)) => {
                     eprintln!("game hook: capturing {}×{} ({}) after {:.1?}", s.cx, s.cy, s.kind(), began.elapsed());
                     source = Some(s);
                 }
+                // Gone already: the hook let go of it since and is starting
+                // over on another (a stop it was sent before this picture
+                // was up, which it keeps till it has one: OBS sends one each
+                // time it stops capturing). That one is opened once it's up,
+                // the last picture kept meanwhile. (This was taken for
+                // another graphics card than ours, and the capture went
+                // through the CPU for good.)
+                Ok(None) => {}
                 Err(e) if !unsafe { (*hook_info).force_shmem } => {
                     // Likely on another graphics card than ours: through the
                     // CPU instead. Stopping makes the hook start over.
                     eprintln!("game hook: {e:#}; trying shared memory");
+                    source = None;
                     unsafe { (*hook_info).force_shmem = true };
                     let _ = unsafe { SetEvent(hook_stop.0) };
                 }
@@ -463,7 +626,7 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, fps: u32, stop
             if Instant::now() > deadline {
                 break Err(anyhow::anyhow!("the hook loaded but sent no picture (is the game drawing?)"));
             }
-            if !nudged && began.elapsed() > Duration::from_secs(3) {
+            if !nudged && began.elapsed() > Duration::from_secs(3) && has_picture(unsafe { &*hook_info }, window) {
                 nudged = true;
                 let _ = unsafe { SetEvent(hook_stop.0) };
             }
@@ -515,12 +678,33 @@ fn run(dir: &Path, gpu: &Gpu, window: HWND, latest: &Arc<Latest>, fps: u32, stop
     };
     // Stopped, unless something else still keeps it capturing (OBS, or our
     // capture taking over from this one): stopping makes it start over, and
-    // that one's picture would stop meanwhile.
+    // that one's picture would stop meanwhile. Only while it has a picture,
+    // and not again if it was just asked to start over: it keeps a stop till
+    // it next has one, and one it let go of by itself (the game deleted its
+    // GL context with its window, or released its swap chain) it's starting
+    // over from already: the stop took that new picture away from the
+    // capture following the game (it showed the last one for 3 s here).
     drop(keepalive);
-    if open_mutex(&format!("CaptureHook_KeepAlive{pid}")).is_none() {
+    let asked = source.as_ref().is_some_and(|s| restarted == Some(s.number));
+    if !asked && has_picture(unsafe { &*hook_info }, window) && open_mutex(&format!("CaptureHook_KeepAlive{pid}")).is_none() {
         let _ = unsafe { SetEvent(hook_stop.0) };
     }
     result
+}
+
+/// Keep the hook copying the game's pictures at least every `interval` ns.
+/// Another capturer of the same game sets its own pace: OBS's Game Capture
+/// sets it back to twice OBS's frame rate every 2 s (its
+/// `reset_frame_interval`, read in OBS's source): with OBS at 60 fps, 120
+/// pictures a second at most, whatever the game draws, far too few to blend
+/// from. Both take their pictures from the same copy, so the quicker pace
+/// serves both: it's set back whenever it's slower.
+fn keep_pace(info: *mut HookInfo, interval: u64) {
+    // Written by the other capturer at any time.
+    let pace = unsafe { &raw mut (*info).frame_interval };
+    if unsafe { pace.read_volatile() } > interval {
+        unsafe { pace.write_volatile(interval) };
+    }
 }
 
 /// The number of the picture the hook copies the game's into, once it has
@@ -534,14 +718,31 @@ fn picture_number(info: *const HookInfo) -> Option<u32> {
     (major != 0).then_some(number)
 }
 
-/// How often to look at the hook's copy of the game's picture, for `fps`
-/// looks a second: four times per look, so that when each picture came up is
-/// known to a quarter of a look (twice, a game at twice the rate came out in
-/// uneven steps), but at most 2400 a second (a guess at what's cheap; each
-/// look still makes a signature), and never under twice per look.
-fn reads_per_second(fps: u32) -> f64 {
-    let fps = fps.max(1) as f64;
-    (4.0 * fps).min(2400.0).max(2.0 * fps)
+/// A window handle the hook wrote in its info: 32 bits, as window handles
+/// are passed between 32- and 64-bit programs, sign-extended.
+fn hook_window(window: u32) -> HWND {
+    HWND(window as i32 as isize as *mut std::ffi::c_void)
+}
+
+/// What the memory telling where the hook's picture is may be named: by the
+/// top-level window of the one it copies from, and the picture's number. The
+/// hook may have picked another window of the game than ours (`window`).
+fn picture_names(info: &HookInfo, window: HWND) -> [String; 3] {
+    let roots = [window, hook_window(info.window)].map(|w| unsafe { GetAncestor(w, GA_ROOT) }.0 as usize as u64);
+    [roots[0], info.window as u64, roots[1]].map(|w| format!("CaptureHook_Texture_{w}_{}", info.map_id))
+}
+
+/// The hook has a picture now: it keeps its memory open while it has one,
+/// and closes it as it lets go. (Taken to while shared memory is captured
+/// from it, which this keeps open too.)
+fn has_picture(info: &HookInfo, window: HWND) -> bool {
+    picture_number(info).is_some() && picture_names(info, window).iter().any(|n| View::open(n, std::mem::size_of::<u32>()).is_some())
+}
+
+/// How often to look at the hook's copy of the game's picture (see
+/// [`CaptureRate::hook_reads_per_second`]).
+pub(crate) fn reads_per_second(rate: CaptureRate) -> f64 {
+    rate.hook_reads_per_second()
 }
 
 /// Start loading the hook into the game with OBS's helper, the way OBS does
@@ -572,6 +773,13 @@ struct Source {
     /// None for shared memory (uploaded by the copy) or a texture shaders
     /// can't read.
     signature_view: Option<ID3D11ShaderResourceView>,
+    /// Its number (see `picture_number`), the window the hook copies the
+    /// game's pictures from (the one the game draws in, which can be a child
+    /// of the one recorded), and the name of the memory the hook tells where
+    /// they are in, which it keeps open for as long as it copies them.
+    number: u32,
+    window: HWND,
+    name: String,
 }
 
 impl Source {
@@ -582,7 +790,31 @@ impl Source {
         }
     }
 
-    fn open(gpu: &Gpu, info: &HookInfo, window: HWND) -> Result<Self> {
+    /// The window the hook copies from is gone from the game (`pid`):
+    /// destroyed, or its handle now another program's. The game made a new
+    /// one, and draws there, and the hook is still on the old one: OBS's
+    /// OpenGL capture copies only the device context it started on (every
+    /// other one the game presents is passed over), and lets go of it only if
+    /// the game resizes that window or deletes its GL context. A game that
+    /// makes its window anew needn't do either: SDL leaves the GL context of
+    /// a window it destroys as it is (ioquake3's `vid_restart` goes that
+    /// way), and LWJGL 2 keeps its context for the new window. The hook then
+    /// copies nothing, ever, and the picture stays as it last was, for every
+    /// capturer; asking it to start over doesn't help while it holds one
+    /// (issue #74). Not when it let go by itself, as it does when the game
+    /// deletes the context first, or for Direct3D (it lets go of a swap
+    /// chain that's released, or presented past for 16 frames): it closes
+    /// its memory then. With shared memory, which this keeps open too, it's
+    /// taken to still have it.
+    fn orphaned(&self, pid: u32) -> bool {
+        let gone = !super::system::window_alive(self.window) || super::system::window_pid(self.window) != pid;
+        gone && (self.memory.is_some() || View::open(&self.name, std::mem::size_of::<u32>()).is_some())
+    }
+
+    /// The hook's picture now, as its info says. None: its memory's gone
+    /// already (the hook makes it before it says it's up, so it let go of
+    /// it since).
+    fn open(gpu: &Gpu, info: &HookInfo, window: HWND) -> Result<Option<Self>> {
         if info.hook_ver_major > HOOK_VER_MAJOR {
             bail!("the hook is version {}.{}, newer than this app knows", info.hook_ver_major, info.hook_ver_minor);
         }
@@ -590,11 +822,9 @@ impl Source {
         if cx < 2 || cy < 2 {
             bail!("the game's picture is {cx}×{cy}");
         }
-        // Named by the game's top-level window and a counter; the hook may
-        // have picked another window of the game than ours.
-        let root = unsafe { GetAncestor(window, GA_ROOT) };
-        let names = [root.0 as usize as u64, info.window as u64].map(|w| format!("CaptureHook_Texture_{w}_{}", info.map_id));
-        let view = names.iter().find_map(|n| View::open(n, info.map_size as usize)).context("can't open the hook's frame")?;
+        let Some((name, view)) = picture_names(info, window).into_iter().find_map(|n| Some((n.clone(), View::open(&n, info.map_size as usize)?))) else {
+            return Ok(None);
+        };
         let (input, memory) = if info.capture_type == 1 {
             let handle = unsafe { *view.ptr::<u32>() } as usize;
             let mut texture: Option<ID3D11Texture2D> = None;
@@ -610,7 +840,7 @@ impl Source {
         let copyable = matches!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_TYPELESS) && !info.flip;
         let view = if copyable { None } else { Some(super::quad::shader_view(gpu, &input)?) };
         let signature_view = if memory.is_some() { None } else { view.clone().or_else(|| super::quad::shader_view(gpu, &input).ok()) };
-        Ok(Self { cx, cy, flip: info.flip, input, view, memory, signature_view })
+        Ok(Some(Self { cx, cy, flip: info.flip, input, view, memory, signature_view, number: info.map_id, window: hook_window(info.window), name }))
     }
 
     /// Copy the newest frame into `latest` (through `target`, its render
@@ -757,10 +987,40 @@ mod tests {
     }
 
     #[test]
+    fn window_handles_from_the_hook() {
+        assert_eq!(hook_window(0x0004_0A2E).0 as isize, 0x0004_0A2E);
+        // Sign-extended, as Windows passes them between 32- and 64-bit programs.
+        assert_eq!(hook_window(0xFFFF_FFFE).0 as isize, -2);
+    }
+
+    #[test]
     fn hook_info_layout() {
         assert_eq!(std::mem::offset_of!(HookInfo, flip), 48);
         assert_eq!(std::mem::offset_of!(HookInfo, frame_interval), 56);
         assert_eq!(std::mem::offset_of!(HookInfo, offsets), 68);
         assert_eq!(std::mem::size_of::<GraphicsOffsets>(), 76);
+    }
+
+    /// The games that don't allow the hook, in any case; games with other
+    /// anti-cheat aren't among them.
+    #[test]
+    fn games_that_dont_allow_the_hook() {
+        for exe in ["cs2.exe", "CS2.EXE", "csgo.exe", "RobloxPlayerBeta.exe", "robloxplayerbeta.exe", "destiny2.exe"] {
+            assert!(not_allowed(exe), "{exe}");
+        }
+        for exe in ["VALORANT-Win64-Shipping.exe", "FortniteClient-Win64-Shipping.exe", "r5apex.exe", "osu!.exe", "cs2", "dota2.exe"] {
+            assert!(!not_allowed(exe), "{exe}");
+        }
+    }
+
+    /// A failure the game kept the hook out of is told from the others
+    /// through the error, whatever context goes round it.
+    #[test]
+    fn kept_out_is_told_through_context() {
+        let e: anyhow::Error = KeptOut("kept out".into()).into();
+        assert!(e.downcast_ref::<KeptOut>().is_some());
+        let e = e.context("game hook");
+        assert!(e.downcast_ref::<KeptOut>().is_some());
+        assert!(anyhow::anyhow!("busy").downcast_ref::<KeptOut>().is_none());
     }
 }

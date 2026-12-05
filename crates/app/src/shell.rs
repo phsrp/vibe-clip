@@ -286,6 +286,22 @@ pub fn cloak(window: &impl raw_window_handle::HasWindowHandle, on: bool) {
     }
 }
 
+/// macOS: the app in the Dock (with its menu bar, and in Cmd-Tab) while its
+/// window is out, and not while it's in the menu bar (`shown`: false), as
+/// menu bar apps do: an "accessory" app, in Apple's words. Hidden there, it
+/// stayed in the Dock, where clicking it did nothing. Shown again, the window
+/// takes the focus as before (egui's `Focus` makes the app the active one).
+#[cfg(target_os = "macos")]
+pub fn show_in_dock(shown: bool) {
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy as Policy};
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    let policy = if shown { Policy::Regular } else { Policy::Accessory };
+    if app.activationPolicy() != policy {
+        app.setActivationPolicy(policy);
+    }
+}
+
 /// macOS: whether the window is on screen (ordered in), as AppKit has it.
 #[cfg(target_os = "macos")]
 pub fn window_shown(window: &impl raw_window_handle::HasWindowHandle) -> bool {
@@ -324,6 +340,12 @@ pub enum ToastAction {
     CopyLink(std::path::PathBuf),
     /// Undo the last change to the Sources page's sources (one removed).
     UndoSources,
+    /// Stop the import from other apps that's running.
+    CancelTransfer,
+    /// Bring these clips, only in the cloud, to this computer.
+    Download(Vec<std::path::PathBuf>),
+    /// Bring these cloud clips back out of Recently deleted (by id).
+    Restore(Vec<String>),
 }
 
 #[derive(Clone)]
@@ -414,8 +436,12 @@ impl App {
         }
         let title_font = theme::font(13.0, W::Semibold);
         let sub_font = theme::font(13.0, W::Medium);
+        // Clipping stopped while Steam records (Pause while Steam records).
+        let paused = parts.is_empty() && self.steam_pause.paused();
         let words: Vec<(Color32, std::sync::Arc<egui::Galley>, Option<std::sync::Arc<egui::Galley>>)> = if parts.is_empty() {
-            vec![(Color32::TRANSPARENT, ui.painter().layout_no_wrap("Not clipping".into(), title_font.clone(), p.text), None)]
+            let (title, sub) = if paused { ("Paused", Some("Steam is recording")) } else { ("Not clipping", None) };
+            let sub = sub.map(|s| ui.painter().layout_no_wrap(s.into(), sub_font.clone(), p.text3));
+            vec![(Color32::TRANSPARENT, ui.painter().layout_no_wrap(title.into(), title_font.clone(), p.text), sub)]
         } else {
             parts
                 .iter()
@@ -449,16 +475,19 @@ impl App {
         };
         let btn = if state.clipping {
             Btn::new(Kind::Primary, if saving { "Saving…" } else { "Save clip" })
-                .keys(self.shortcut_keys(A::SaveClip))
+                // The keys that do the same: all that's kept.
+                .keys(self.settings.shortcuts.whole_clip().and_then(|a| self.shortcut_keys(a)))
                 .tip(format!("Save the last {}", crate::settings_ui::length_words(self.settings.replay_seconds)))
         } else if state.recording {
             Btn::new(Kind::Stop, "Stop recording").with_icon(egui_phosphor::fill::STOP).filled().keys(self.shortcut_keys(A::ToggleRecord)).tip("Stop and save the recording")
         } else if state.streaming {
             Btn::new(Kind::Live, "End stream").with_icon(egui_phosphor::fill::STOP).filled().tip("Stop streaming, everywhere it's going")
         } else {
-            Btn::new(Kind::Primary, "Start clipping")
-                .keys(self.shortcut_keys(A::ToggleBuffer))
-                .tip(format!("Keep the last {} ready to save", crate::settings_ui::length_words(self.settings.replay_seconds)))
+            Btn::new(Kind::Primary, "Start clipping").keys(self.shortcut_keys(A::ToggleBuffer)).tip(if paused {
+                "Steam is recording. Clip anyway: it stays on until Steam's next recording".to_owned()
+            } else {
+                format!("Keep the last {} ready to save", crate::settings_ui::length_words(self.settings.replay_seconds))
+            })
         }
         .id("recorder_action");
         let btn = if compact { btn.keys(None) } else { btn };
@@ -516,7 +545,13 @@ impl App {
             ui_kit::chevron(&painter, Pos2::new(r.right() - 14.0, r.center().y), 3.5, turn, p.text3);
             let said = || {
                 let all: Vec<String> = parts.iter().map(|(_, _, t, s)| s.as_ref().map_or_else(|| (*t).to_owned(), |s| format!("{t}  {s}"))).collect();
-                if all.is_empty() { "Not clipping".to_owned() } else { all.join(" · ") }
+                if !all.is_empty() {
+                    all.join(" · ")
+                } else if paused {
+                    "Paused: Steam is recording".to_owned()
+                } else {
+                    "Not clipping".to_owned()
+                }
             };
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if compact { said() } else { "More options".to_owned() });
             egui::Popup::menu(&resp)
@@ -877,6 +912,14 @@ impl App {
                 ToastAction::Undelete(binned) => self.undelete(binned),
                 ToastAction::CopyLink(clip) => self.copy_link(&clip),
                 ToastAction::UndoSources => self.undo_arrangement(),
+                ToastAction::CancelTransfer => self.cancel_transfer(),
+                ToastAction::Download(clips) => self.download_clips(&clips),
+                ToastAction::Restore(ids) => {
+                    let ctx = self.ctx();
+                    for id in ids {
+                        self.restore(&ctx, id);
+                    }
+                }
             }
         }
     }
@@ -936,7 +979,10 @@ impl App {
             egui::Grid::new("keys_grid").num_columns(2).spacing(vec2(18.0, 8.0)).show(ui, |ui| {
                 for (k, what) in rows {
                     // "Cmd" is the command key: Ctrl off a Mac.
-                    ui.label(theme::text(k.replace("Cmd", crate::shortcuts::cmd_name()), 13.5, W::Semibold).color(p.text));
+                    // ↑ and ↓ aren't in the app's text font (they showed as
+                    // squares), so they're drawn with the icon font's arrows.
+                    let keys = k.replace("Cmd", crate::shortcuts::cmd_name()).replace('↑', icon::ARROW_UP).replace('↓', icon::ARROW_DOWN);
+                    ui.label(theme::text(keys, 13.5, W::Semibold).color(p.text));
                     ui.label(theme::text(*what, 13.5, W::Regular).color(p.text2));
                     ui.end_row();
                 }
@@ -979,11 +1025,15 @@ fn stop_key(mode: Mode) -> &'static str {
 }
 
 /// How a place streamed to is doing, in a few words: "Live 12:03",
-/// "Connecting…", "Trying again in 8 s".
+/// "Live 12:03 · can't keep up" (frames were left out in the last few
+/// seconds), "Connecting…", "Trying again in 8 s".
 pub(crate) fn link_words(d: &capture::stream::DestinationStatus) -> String {
     use capture::stream::Link;
     match d.link {
         Link::Connecting { .. } => "Connecting…".into(),
+        Link::Live { since } if d.dropped_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) => {
+            format!("Live {} · can't keep up", thumbs::format_duration(since.elapsed()))
+        }
         Link::Live { since } => format!("Live {}", thumbs::format_duration(since.elapsed())),
         Link::Waiting { at, .. } => format!("Trying again in {} s", at.saturating_duration_since(Instant::now()).as_secs().max(1)),
         Link::Ended => "Ended".into(),

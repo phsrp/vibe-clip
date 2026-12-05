@@ -31,7 +31,7 @@ pub(crate) mod export;
 pub mod decode;
 pub(crate) mod direct;
 pub mod gpu;
-mod h264;
+mod encode;
 pub mod hook;
 mod layers;
 mod loopback;
@@ -55,12 +55,20 @@ pub(crate) use camera::{controls as camera_controls, picture as camera_picture, 
 pub use system::{app_window_size, cursor_state, display_bounds, focus_facts, foreground_app_path, foreground_exe, list_apps, list_screens, list_windowed_apps};
 pub(crate) use system::display_pixels;
 
-use crate::mixer::{self, Clock, LiveAudio, MixChange, MixInput};
+pub fn av1_support() -> crate::Av1Support {
+    encode::av1_support()
+}
+
+pub fn av1_decode_available() -> bool {
+    direct::av1_decode_available()
+}
+
+use crate::mixer::{self, Clock, LiveAudio, MixChange, MixInput, OwnTrack, TrackBlock, TrackTx};
 use crate::mp4mux::Spec;
 use crate::outputs::{Capture, Outputs};
-use crate::sources::{AudioCapture, AudioSource, mix_inputs, track_layout};
+use crate::sources::{AudioCapture, AudioSource, CaptureTracks, mix_inputs, sort_tracks, start_tracks};
 use crate::stream::StreamSettings;
-use crate::writer::{self, Media, Writer};
+use crate::writer::{self, NewTrack, TrackSound, Writer};
 use crate::{BlendShape, EncodeSettings, Mode, Recorder, Running, VideoSource, eprintln_later};
 use aac::AacEncoder;
 use crate::mp4file::Layout;
@@ -86,8 +94,8 @@ impl Recorder for WinRecorder {
         self.outputs.start(mode, settings, |s, mov| Session::start(s, &live, mov))
     }
 
-    fn save_clip(&mut self, dir: &Path) -> Result<crate::PendingClip> {
-        self.outputs.save_clip(dir)
+    fn save_clip_of(&mut self, dir: &Path, seconds: Option<u32>) -> Result<crate::PendingClip> {
+        self.outputs.save_clip(dir, seconds)
     }
 
     fn stop(&mut self, mode: Mode, dir: Option<&Path>) -> Result<Option<PathBuf>> {
@@ -130,7 +138,7 @@ impl Recorder for WinRecorder {
         system::com_init();
         let gpu = d3d::Gpu::for_capture()?;
         let (source, (w, h)) = PictureSource::plan(video)?;
-        let picture = source.open(&gpu, w, h, 60, None)?;
+        let picture = source.open(&gpu, w, h, d3d::CaptureRate::new(60, 1), None)?;
         // A screen has its picture by now; games and apps take a moment to
         // find the one that's showing.
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -190,6 +198,8 @@ struct Session {
     custom_clean: Option<Vec<bool>>,
     /// AAC encoder threads, one per track; they end when the mixer drops its senders.
     encoders: Vec<JoinHandle<()>>,
+    /// Which sources have a track of their own: one added gets one.
+    tracks: CaptureTracks,
     writer_tx: Sender<writer::Command>,
     writer: Option<Writer>,
     /// Frames a second, and the frame's size.
@@ -224,7 +234,8 @@ struct StreamOut {
     /// At a fraction of the frame rate, with frame blending on: the frames
     /// in its own time averaged (`StreamBlend`), and converted from that.
     blended: Option<(StreamBlend, d3d::Converter)>,
-    encoder: h264::Encoder,
+    encoder: encode::Encoder,
+    size: (u32, u32),
     every: i64,
     /// Frames its encoder couldn't take.
     dropped: u64,
@@ -317,12 +328,12 @@ impl StreamBlend {
     /// The pacer's frame, added (each the same in the average).
     fn add(&mut self, gpu: &d3d::Gpu) {
         self.count += 1;
-        self.quad.average_light(gpu, &self.light.0, self.size, &self.from, 1.0 / self.count as f32);
+        self.quad.average_light(gpu, &self.light.0, self.size, &self.from, 1.0 / self.count as f32, self.size);
     }
 
     /// The stream frame's done: its average, for the converter.
     fn finish(&mut self, gpu: &d3d::Gpu, content: (u32, u32)) {
-        self.quad.from_light(gpu, &self.out_target, self.size, &self.light.1);
+        self.quad.from_light(gpu, &self.out_target, self.size, &self.light.1, self.size);
         self.out.mark_frame(content);
         self.count = 0;
     }
@@ -345,18 +356,25 @@ impl Capture for Session {
         for (i, r) in renditions.iter().enumerate() {
             let every = (self.fps / r.fps.max(1)).max(1) as i64;
             let (width, height) = crate::output_size(self.size.0, self.size.1, r.short_side);
-            let setup = h264::Setup { fps: r.fps, kbps: r.kbps, hardware: from.hardware, export: false, stream: Some(i) };
-            let encoder = h264::Encoder::start_with(&from.gpu, width, height, setup, self.writer_tx.clone())?;
-            let direct = d3d::Converter::new(&from.gpu, &from.average, camera(), &encoder.pool.textures, true, width, height, r.fps, from.screen.clone())?;
+            let setup = encode::Setup {
+                codec: crate::VideoCodec::H264,
+                mode: if from.hardware { crate::EncoderMode::Auto } else { crate::EncoderMode::Software },
+                fps: r.fps,
+                kbps: r.kbps,
+                export: false,
+                stream: Some(i),
+            };
+            let encoder = encode::Encoder::start_with(&from.gpu, width, height, setup, self.writer_tx.clone())?;
+            let direct = d3d::Converter::new(&from.gpu, &from.average, camera(), true, &encoder.pool.textures, true, width, height, r.fps, from.screen.clone())?;
             let blended = if every > 1 {
                 let b = StreamBlend::new(&from.gpu, &from.average)?;
-                let c = d3d::Converter::new(&from.gpu, &b.out, camera(), &encoder.pool.textures, true, width, height, r.fps, from.screen.clone())?;
+                let c = d3d::Converter::new(&from.gpu, &b.out, camera(), true, &encoder.pool.textures, true, width, height, r.fps, from.screen.clone())?;
                 Some((b, c))
             } else {
                 None
             };
             eprintln!("stream: {} at {width}×{height}, {} fps, {} kb/s", encoder.name, r.fps, r.kbps);
-            outs.push(StreamOut { direct, blended, encoder, every, dropped: 0 });
+            outs.push(StreamOut { direct, blended, encoder, size: (width, height), every, dropped: 0 });
         }
         *self.stream_ctl.lock().unwrap() = Some(outs);
         Ok(())
@@ -379,15 +397,15 @@ impl Session {
 
         // Custom tracks (Vibe Clip), or HasteClip's own: one per source.
         let custom = (!s.custom_tracks.is_empty()).then(|| crate::sources::custom_layout(&s.sources, &s.custom_tracks));
-        let (titles, comment, has_rest) = match &custom {
-            Some(c) => (c.titles.clone(), c.comment.clone(), c.has_rest),
-            None => track_layout(&s.sources),
+        let (titles, roles): (Vec<String>, Vec<writer::Role>) = match &custom {
+            Some(c) => crate::sources::custom_start_tracks(c).into_iter().unzip(),
+            None => start_tracks(&s.sources).into_iter().unzip(),
         };
         let aac: Vec<AacEncoder> = titles.iter().map(|_| AacEncoder::new(AUDIO_BITRATE)).collect::<Result<_>>()?;
         let layout = Layout {
-            spec: Spec { width, height, fps: s.fps, audio_titles: titles, audio_bitrate: AUDIO_BITRATE, comment, mov, reorder: 0 },
+            spec: Spec { width, height, fps: s.fps, audio_titles: titles, audio_bitrate: AUDIO_BITRATE, comment: String::new(), mov, reorder: 0 },
         };
-        let writer = Writer::new(layout, s.fps);
+        let writer = Writer::new(layout, roles.clone(), s.fps);
         let writer_tx = writer.tx.clone();
 
         let mut session = Self {
@@ -400,6 +418,7 @@ impl Session {
             mix_changes: None,
             custom_clean: custom.as_ref().map(|c| c.clean.clone()),
             encoders: Vec::new(),
+            tracks: CaptureTracks::new(&s.sources, roles.len()),
             writer_tx,
             writer: Some(writer),
             fps: s.fps,
@@ -413,37 +432,35 @@ impl Session {
             // each own track, the rest.
             let mut pcm_senders = Vec::new();
             for (track, enc) in aac.into_iter().enumerate() {
-                let (tx, rx) = mpsc::channel::<Vec<f32>>();
+                let (tx, rx) = mpsc::channel::<TrackBlock>();
                 pcm_senders.push(tx);
                 session.encoders.push(spawn_aac(track, enc, rx, session.writer_tx.clone()));
             }
-            let mut tracks = pcm_senders.into_iter();
-            let mix_track = tracks.next();
+            let (mut sums, mut own) = sort_tracks(&roles, pcm_senders);
             let audio = AudioCapture::start(&s.sources, live, clock.clone())?;
-            let (inputs, bus_tracks) = match &custom {
-                None => (mix_inputs(&s.sources, &audio.feeds, live, |_| tracks.next()), Vec::new()),
-                // The custom tracks, then each source into the ones it's in.
+            let inputs = match &custom {
+                None => mix_inputs(&s.sources, &audio.feeds, live, |_| own.next()),
+                // The custom tracks (the "own" ones, in order), then each
+                // source into the ones it's in.
                 Some(c) => {
-                    let buses: Vec<_> = (0..s.custom_tracks.len()).filter_map(|_| tracks.next()).collect();
+                    sums.buses = own.collect();
+                    let n = sums.buses.len();
                     let mut inputs = mix_inputs(&s.sources, &audio.feeds, live, |_| None);
                     for (i, input) in inputs.iter_mut().enumerate() {
-                        input.buses = s.sources[i].buses.iter().copied().filter(|&b| b < buses.len()).collect();
+                        input.buses = s.sources[i].buses.iter().copied().filter(|&b| b < n).collect();
                         input.covered = c.covered[i];
                     }
-                    (inputs, buses)
+                    inputs
                 }
             };
-            let rest_track = if has_rest { tracks.next() } else { None };
             session.audio = Some(audio);
             let stop = Arc::new(AtomicBool::new(false));
             let (mix_changes, changes) = mpsc::channel();
             session.mix_changes = Some(mix_changes);
-            let mixer = mixer::spawn_changing_mixer_with_buses(
+            let mixer = mixer::spawn_changing_mixer(
                 inputs,
                 changes,
-                mix_track,
-                rest_track,
-                bus_tracks,
+                sums,
                 live.clone(),
                 clock.clone(),
                 host_now,
@@ -452,20 +469,21 @@ impl Session {
             );
             session.mixer = Some((stop, mixer));
 
-            let encoder = h264::Encoder::start(&gpu, width, height, s, session.writer_tx.clone())?;
+            let encoder = encode::Encoder::start(&gpu, width, height, s, session.writer_tx.clone())?;
             session.apps = picture_source.apps();
             // The screen is captured fast enough for every look to find a new
-            // picture: the capture's rate limits are set from the looks per
-            // second, not the frame rate (at 60 fps they'd hold it to 240).
-            let looks_per_second = s.fps * s.blend_samples.max(1);
-            let picture = picture_source.open(&gpu, canvas_w, canvas_h, looks_per_second, s.away_screen.clone())?;
+            // picture: without blending, four times the frame rate; with
+            // blending, scaled from the looks per second.
+            let looks = s.blend_samples.max(1);
+            let rate = d3d::CaptureRate::new(s.fps, looks);
+            let picture = picture_source.open(&gpu, canvas_w, canvas_h, rate, s.away_screen.clone())?;
             let latest = picture.latest.clone();
             session.video = Some(picture.video);
-            session.switch = Some(Switch { gpu: gpu.clone(), latest: latest.clone(), fps: looks_per_second, away: s.away_screen.clone(), source: s.video.clone() });
+            session.switch = Some(Switch { gpu: gpu.clone(), latest: latest.clone(), rate, away: s.away_screen.clone(), source: s.video.clone() });
             // The other layers: a webcam or display that can't open doesn't
             // stop the recording (its status says why), the picture goes on
             // without it.
-            let feeds = layers::Feeds::new(&gpu, s.layers.clone(), looks_per_second);
+            let feeds = layers::Feeds::new(&gpu, s.layers.clone(), rate);
             let overlay = Some(feeds.clone());
             // Each frame comes from the pictures shown during it, timed by
             // when each came up (see `FrameBlend`): with blending their
@@ -474,21 +492,24 @@ impl Session {
             // pictures of a game at the recording's rate (a 300 fps game
             // recorded at 300: up to 22% of frames), as the clock and the
             // game's pictures drifted past each other.
-            let looks = s.blend_samples.max(1);
             let shutter = crate::shutter::Shutter::new(looks, s.blend_shape);
-            let blend = FrameBlend::new(&gpu, &latest, looks, shutter.frames_open())?;
+            let src_size = (latest.width, latest.height);
+            let blend_max = desired_blend_size(&s.screen.lock().unwrap(), latest.content(), src_size, (width, height));
+            let blend = FrameBlend::new_sized(&gpu, &latest, looks, blend_max)?;
             latest.set_wants_queue(true);
-            let converter = d3d::Converter::new(&gpu, &blend.average, overlay.clone(), &encoder.pool.textures, true, width, height, s.fps, s.screen.clone())?;
+            // Each Display and Window source drawn from its own blend, as
+            // the recording's own capture is (see `Source`).
+            let converter = d3d::Converter::new(&gpu, &blend.average, overlay.clone(), true, &encoder.pool.textures, true, width, height, s.fps, s.screen.clone())?;
             let preview = d3d::Previewer::new(&gpu, &latest, overlay, width, height, s.fps, s.screen.clone(), crate::preview::new_producer())?;
             session.stream_from = Some(StreamFrom {
                 gpu: gpu.clone(),
                 average: blend.average.clone(),
                 feeds: feeds.clone(),
                 screen: s.screen.clone(),
-                hardware: s.use_hardware,
+                hardware: s.encoder != crate::EncoderMode::Software,
             });
             let ctl = PacerCtl { blend: session.blend_ctl.clone(), stream: session.stream_ctl.clone() };
-            session.pacer = Some(spawn_blend_pacer(s.fps, looks, shutter, latest, blend, converter, encoder, preview, Some(feeds), clock, ctl));
+            session.pacer = Some(spawn_blend_pacer(s.fps, (width, height), looks, shutter, latest, blend, converter, encoder, preview, Some(feeds), s.screen.clone(), clock, ctl)?);
             Ok(())
         })();
         if let Err(e) = started {
@@ -507,10 +528,14 @@ impl Session {
         }
         let looks = looks.max(1);
         *self.blend_ctl.lock().unwrap() = Some((looks, shape));
-        let rate = self.fps * looks;
-        if self.switch.as_ref().is_some_and(|sw| sw.fps != rate) {
+        let rate = d3d::CaptureRate::new(self.fps, looks);
+        // Displays and windows shown too, as fast as the looks.
+        if let Some(from) = &self.stream_from {
+            from.feeds.set_rate(rate);
+        }
+        if self.switch.as_ref().is_some_and(|sw| sw.rate != rate) {
             if let Some(sw) = &mut self.switch {
-                sw.fps = rate;
+                sw.rate = rate;
             }
             self.restart_video();
         }
@@ -532,7 +557,7 @@ impl Session {
             old.stop();
         }
         let apps = source.apps();
-        match source.start(&sw.gpu, &sw.latest, sw.fps, sw.away.clone()) {
+        match source.start(&sw.gpu, &sw.latest, sw.rate, sw.away.clone()) {
             Ok(v) => {
                 // The games and apps followed, as they were.
                 if let (Some(new), Some(old)) = (&apps, &self.apps) {
@@ -573,7 +598,7 @@ impl Session {
             old.stop();
         }
         let apps = source.apps();
-        match source.start(&sw.gpu, &sw.latest, sw.fps, sw.away.clone()) {
+        match source.start(&sw.gpu, &sw.latest, sw.rate, sw.away.clone()) {
             Ok(v) => {
                 self.video = Some(v);
                 self.apps = apps;
@@ -585,7 +610,7 @@ impl Session {
                 // Back to what it was recording.
                 if let Ok((old, _)) = PictureSource::plan(&sw.source) {
                     self.apps = old.apps();
-                    self.video = old.start(&sw.gpu, &sw.latest, sw.fps, sw.away.clone()).ok();
+                    self.video = old.start(&sw.gpu, &sw.latest, sw.rate, sw.away.clone()).ok();
                 }
                 false
             }
@@ -603,9 +628,9 @@ impl Session {
             let _ = changes.send(MixChange::Remove(source.id));
         }
         for (source, feed) in added {
-            eprintln!("audio source \"{}\": added while capturing, into the mix", source.name);
-            // Custom tracks: into its tracks. Not in the mix, it stays out of
-            // those that make the mix up (the file says they add up to it).
+            // Custom tracks: no track of its own, into its custom tracks. Not
+            // in the mix, it stays out of those that make the mix up (the
+            // file says they add up to it).
             let (buses, covered) = match &self.custom_clean {
                 Some(clean) => {
                     let buses: Vec<usize> = source.buses.iter().copied().filter(|&b| clean.get(b).is_some_and(|&c| source.in_mix || !c)).collect();
@@ -614,7 +639,21 @@ impl Session {
                 }
                 None => (Vec::new(), false),
             };
-            let input = MixInput { channel: live.channel(&source.id), id: source.id, feed, in_mix: source.in_mix, track: None, buses, covered };
+            let own_tracks = self.custom_clean.is_none();
+            let track = own_tracks.then(|| self.tracks.new_track(&source)).flatten().and_then(|(index, role)| match start_track(index, role, &source, &self.writer_tx) {
+                Ok((tx, encoder)) => {
+                    self.encoders.push(encoder);
+                    Some(OwnTrack { tx, late: true })
+                }
+                Err(e) => {
+                    eprintln!("audio source \"{}\": its own track couldn't start: {e:#}", source.name);
+                    self.tracks.not_started(&source);
+                    None
+                }
+            });
+            let into = if track.is_some() { "into the mix and a track of its own" } else { "into the mix" };
+            eprintln!("audio source \"{}\": added while capturing, {into}", source.name);
+            let input = MixInput { channel: live.channel(&source.id), id: source.id, feed, in_mix: source.in_mix, track, buses, covered };
             let _ = changes.send(MixChange::Add(input));
         }
         true
@@ -701,7 +740,7 @@ type AppList = Arc<std::sync::Mutex<AppsConfig>>;
 struct Switch {
     gpu: d3d::Gpu,
     latest: Arc<d3d::Latest>,
-    fps: u32,
+    rate: d3d::CaptureRate,
     away: Option<Arc<crate::StillImage>>,
     /// What it's recording now.
     source: VideoSource,
@@ -732,7 +771,7 @@ impl PictureSource {
         })
     }
 
-    fn open(self, gpu: &d3d::Gpu, width: u32, height: u32, fps: u32, away: Option<Arc<crate::StillImage>>) -> Result<Picture> {
+    fn open(self, gpu: &d3d::Gpu, width: u32, height: u32, rate: d3d::CaptureRate, away: Option<Arc<crate::StillImage>>) -> Result<Picture> {
         // What's captured is copied 1:1 before it's scaled into the frame, so the
         // copy must hold all of it. A display is its own size; an app's window
         // can be on any display — on a portrait one, taller than the frame — so
@@ -745,12 +784,12 @@ impl PictureSource {
             (w.max(width), h.max(height))
         };
         let latest = d3d::Latest::new(gpu, copy_w, copy_h)?;
-        let video = self.start(gpu, &latest, fps, away)?;
+        let video = self.start(gpu, &latest, rate, away)?;
         Ok(Picture { video, latest })
     }
 
     /// Start recording into `latest`.
-    fn start(self, gpu: &d3d::Gpu, latest: &Arc<d3d::Latest>, fps: u32, away: Option<Arc<crate::StillImage>>) -> Result<Video> {
+    fn start(self, gpu: &d3d::Gpu, latest: &Arc<d3d::Latest>, rate: d3d::CaptureRate, away: Option<Arc<crate::StillImage>>) -> Result<Video> {
         Ok(match self {
             PictureSource::Apps(list) => {
                 // The away screen (black with it off) until one of the
@@ -760,11 +799,11 @@ impl PictureSource {
                     Some(image) => latest.show_still(image)?,
                     None => latest.clear()?,
                 }
-                Video::follow_apps(gpu.clone(), latest.clone(), list, fps, away)
+                Video::follow_apps(gpu.clone(), latest.clone(), list, rate, away)
             }
             PictureSource::Screen(id, item, monitor, hook, method) => {
                 let by = NEXT_FOLLOWER.fetch_add(1, Ordering::Relaxed);
-                let capture = DisplayCapture::start(gpu, &item, monitor, latest, fps, method, by)?;
+                let capture = DisplayCapture::start(gpu, &item, monitor, latest, rate, method, by)?;
                 // Wait for the first frame so a capture that can't see the screen
                 // fails here, visibly, instead of producing an empty file.
                 let deadline = Instant::now() + Duration::from_secs(3);
@@ -774,7 +813,7 @@ impl PictureSource {
                     }
                     thread::sleep(Duration::from_millis(10));
                 }
-                Video::follow_screen(gpu.clone(), latest.clone(), id, item, monitor, capture, fps, hook, method, by)
+                Video::follow_screen(gpu.clone(), latest.clone(), id, item, monitor, capture, rate, hook, method, by)
             }
         })
     }
@@ -821,9 +860,10 @@ impl PreviewCapture {
                 if let (PictureSource::Apps(list), Some(shared)) = (&mut source, apps2) {
                     *list = shared; // so `update` reaches the running follower
                 }
-                let picture = source.open(&gpu, w, h, fps, away)?;
+                let rate = d3d::CaptureRate::new(fps, 1);
+                let picture = source.open(&gpu, w, h, rate, away)?;
                 let (width, height) = size.of(w, h);
-                let feeds = layers::Feeds::new(&gpu, layers, fps);
+                let feeds = layers::Feeds::new(&gpu, layers, rate);
                 let preview = d3d::Previewer::new(&gpu, &picture.latest, Some(feeds.clone()), width, height, fps, screen, generation)?;
                 Ok((picture, preview, feeds))
             })();
@@ -881,20 +921,73 @@ impl Drop for PreviewCapture {
     }
 }
 
-/// One app window's capture: Windows' own (also watched for freezing, when
-/// the hook may take over), or the game capture hook.
+/// One app window's capture: Windows' own, as its game's plan has it (watched
+/// for freezing where the hook may take over, or where it's needed but
+/// can't), or the game capture hook.
 enum WindowCapture {
-    Wgc(d3d::Capture, bool),
+    Wgc(d3d::Capture, hook::Plan),
     Hook(hook::HookCapture),
 }
 
 impl WindowCapture {
+    /// Capture `window` into `latest` as `plan` says: through the hook, or
+    /// with Windows' capture (watched, as the plan has it).
+    fn start(gpu: &d3d::Gpu, window: windows::Win32::Foundation::HWND, plan: hook::Plan, latest: &Arc<d3d::Latest>, rate: d3d::CaptureRate) -> Result<Self> {
+        match plan {
+            hook::Plan::Hook => hook::HookCapture::start(gpu, window, latest, rate).map(WindowCapture::Hook),
+            p => d3d::window_item(window)
+                .and_then(|item| d3d::Capture::start(gpu, &item, latest, d3d::Of::Window(window), rate))
+                .map(|c| WindowCapture::Wgc(c, p)),
+        }
+    }
+
     fn is_closed(&self) -> bool {
         match self {
             WindowCapture::Wgc(c, _) => c.is_closed(),
             WindowCapture::Hook(h) => h.ended().is_some(),
         }
     }
+}
+
+/// How to capture game `app`'s window `window` now, and why (for the log):
+/// as game capture (`hook`) and the game have it (see [`hook::plan`]);
+/// through the hook from the start once Windows' capture froze on it
+/// (`frozen`); and not while the hook failed on the window lately, nor once
+/// the game kept it out each time it was tried (`failures`).
+fn window_plan(app: &str, window: windows::Win32::Foundation::HWND, hook: &crate::GameHook, frozen: bool, failures: &HookFailures) -> (hook::Plan, String) {
+    let (mut plan, mut why) = hook::plan(app, window, hook);
+    if plan == hook::Plan::Watch && frozen {
+        plan = hook::Plan::Hook;
+    }
+    if plan == hook::Plan::Hook {
+        if failures.given_up(system::launch_of(window)) || failures.given_up_on(window.0 as usize) {
+            plan = hook::Plan::Blocked { why: hook::kept_out(window), needed: true };
+            why = "it kept the hook out each time it was tried".into();
+        } else if failures.holds_off(window.0 as usize, Instant::now()) {
+            plan = hook::Plan::Wgc;
+            why = "the hook failed on this window".into();
+        }
+    }
+    (plan, why)
+}
+
+/// How busy a fullscreen game in focus keeps the graphics card drawing (in
+/// percent), if it draws while Windows' capture of its `window` (`capture`)
+/// has had nothing from it for [`FROZEN`]: Windows can't see it (exclusive
+/// fullscreen, see [`Sight`]). One that doesn't draw has nothing to see, and
+/// is looked at again later.
+fn unseen_drawing(sight: &mut Sight, gpu: &d3d::Gpu, gpu_use: &mut Option<gpu::GpuUse>, window: windows::Win32::Foundation::HWND, capture: &d3d::Capture) -> Option<f64> {
+    let percent = drawing(gpu_use, window)?;
+    let unseen = sight.unseen(gpu, (window.0 as usize, system::window_place(window)), Some(system::window_monitor(window)), capture.since_last_frame())?;
+    if unseen <= FROZEN {
+        return None;
+    }
+    if percent <= DRAWING {
+        // Nothing to see: it doesn't draw.
+        sight.look_later();
+        return None;
+    }
+    Some(percent)
 }
 
 /// Exclusive fullscreen: a fullscreen game in focus is drawing (on the
@@ -978,7 +1071,8 @@ impl Sight {
     /// (`probe`: Windows' capture records it), else by how long the capture's
     /// had nothing new (`own`: Desktop Duplication's own pictures, or Windows'
     /// capture's frames where the display can't be duplicated). None: it was
-    /// seen lately, and isn't looked at now.
+    /// seen lately, and isn't looked at now, or another look at its display
+    /// is going on (see [`dupl::Probe::start`]).
     fn unseen(&mut self, gpu: &d3d::Gpu, window: WindowAt, probe: Option<windows::Win32::Graphics::Gdi::HMONITOR>, own: Duration) -> Option<Duration> {
         let now = Instant::now();
         if self.window.is_none_or(|(w, _)| w != window) {
@@ -993,7 +1087,11 @@ impl Sight {
                 return None;
             }
             match dupl::Probe::start(gpu, monitor) {
-                Ok(probe) => self.probe = Some(probe),
+                Ok(Some(probe)) => self.probe = Some(probe),
+                // Another follower's look at the display is going on (the
+                // recording's and a Window source's, at one game): this one
+                // looks once it's over.
+                Ok(None) => return None,
                 Err(why) => {
                     // Once: it's the same each time a game comes up.
                     static SAID: std::sync::Once = std::sync::Once::new();
@@ -1017,6 +1115,350 @@ impl Sight {
         self.probe = None;
         self.wait = (self.wait * 2).clamp(LOOK_AGAIN.0, LOOK_AGAIN.1);
         self.next = Some(Instant::now() + self.wait);
+    }
+}
+
+/// How long after the game capture hook failed on a window to try it there
+/// again: at first, then twice as long each time it fails again, up to the
+/// second. A guess.
+const RETRY_HOOK: (Duration, Duration) = (Duration::from_secs(10), Duration::from_secs(300));
+
+/// How many times a run of a game may keep the game capture hook out (see
+/// `hook::KeptOut`) before it's left alone till the game starts again: the
+/// first try and one more. Each try is another knock at its anti-cheat's
+/// door, which can cost the game a hitch.
+const KEPT_OUT_TRIES: u32 = 2;
+
+/// Windows the game capture hook failed on (it didn't load in time, sent no
+/// picture, or stopped), recorded with Windows' capture or the display's
+/// meanwhile. Not for good: a game still loading when it comes up can keep
+/// the hook from loading in the time it gets, and one Windows' capture can't
+/// see then stayed recorded as the last picture before it, the desktop, till
+/// clipping started again (issue #46). The hook's tried again a while later
+/// (see [`RETRY_HOOK`]), and as soon as the window's back in focus after
+/// being left (alt-tab and back, which got it going before). A game that
+/// kept it out ([`KEPT_OUT_TRIES`] times in one run) isn't tried again
+/// till it's started again.
+#[derive(Default)]
+struct HookFailures {
+    windows: std::collections::HashMap<usize, HookFailed>,
+    /// How many times each run of a game kept the hook out. Kept when its
+    /// windows close: a game that makes its window anew is the same run.
+    kept_out: std::collections::HashMap<system::Launch, u32>,
+}
+
+struct HookFailed {
+    /// When to try again, and how long after that if it fails again.
+    again: Instant,
+    wait: Duration,
+    /// The window's been out of focus since.
+    left: bool,
+    /// Taken up again (see [`HookFailures::due`]); till it fails again.
+    trying: bool,
+    /// The run of the game the window is of.
+    launch: Option<system::Launch>,
+}
+
+impl HookFailures {
+    /// The hook failed on `window`, of the game's run `launch`; `kept_out`:
+    /// the game kept it out (see `hook::Ended::kept_out`).
+    fn failed(&mut self, window: usize, now: Instant, launch: Option<system::Launch>, kept_out: bool) {
+        let wait = self.windows.get(&window).map_or(RETRY_HOOK.0, |f| (f.wait * 2).min(RETRY_HOOK.1));
+        self.windows.insert(window, HookFailed { again: now + wait, wait, left: false, trying: false, launch });
+        if kept_out && let Some(launch) = launch {
+            *self.kept_out.entry(launch).or_default() += 1;
+        }
+    }
+
+    /// Whether this run of a game kept the hook out as many times as it may
+    /// (see [`KEPT_OUT_TRIES`]): it's not tried on it again.
+    fn given_up(&self, launch: Option<system::Launch>) -> bool {
+        launch.and_then(|l| self.kept_out.get(&l)).is_some_and(|n| *n >= KEPT_OUT_TRIES)
+    }
+
+    /// [`Self::given_up`] on the game `window` is of.
+    fn given_up_on(&self, window: usize) -> bool {
+        self.windows.get(&window).is_some_and(|f| self.given_up(f.launch))
+    }
+
+    /// Whether `window`'s still to be left to Windows' capture.
+    fn holds_off(&self, window: usize, now: Instant) -> bool {
+        self.windows.get(&window).is_some_and(|f| self.given_up(f.launch) || !f.trying && now < f.again)
+    }
+
+    /// Whether to try the hook on `window` again now, where nothing else
+    /// would (its Windows' capture is kept while it's in focus): once, till
+    /// it fails again.
+    fn due(&mut self, window: usize, now: Instant) -> bool {
+        if self.given_up_on(window) {
+            return false;
+        }
+        match self.windows.get_mut(&window) {
+            Some(f) if !f.trying && now >= f.again => {
+                f.trying = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Which window's in focus now (none: not one of these): one back in
+    /// focus after being left is tried again at once. Closed windows are
+    /// forgotten.
+    fn focus(&mut self, focused: Option<usize>, now: Instant, alive: impl Fn(usize) -> bool) {
+        self.windows.retain(|w, _| alive(*w));
+        for (w, f) in &mut self.windows {
+            if Some(*w) != focused {
+                f.left = true;
+            } else if std::mem::take(&mut f.left) && !f.trying {
+                f.again = f.again.min(now);
+            }
+        }
+    }
+}
+
+/// What game capture is doing for the game a follower follows (see
+/// [`crate::game_capture_now`]), and which follower said so (its number: a
+/// preview's closing as a recording's starts mustn't take the recording's
+/// away).
+static GAME_NOW: std::sync::Mutex<Option<(u64, crate::GameCaptureNow)>> = std::sync::Mutex::new(None);
+
+pub(crate) fn game_capture_now() -> Option<crate::GameCaptureNow> {
+    GAME_NOW.lock().unwrap().as_ref().map(|(_, now)| now.clone())
+}
+
+/// What game capture is doing in Window sources' windows (see
+/// [`crate::window_game_capture_now`]): by the capture of the source that
+/// said so (its number), with the app it records.
+static WINDOW_GAME_NOW: std::sync::Mutex<Vec<(u64, String, crate::GameCaptureNow)>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn window_game_capture_now(app: &str) -> Option<crate::GameCaptureNow> {
+    WINDOW_GAME_NOW.lock().unwrap().iter().rev().find(|(_, a, _)| a.eq_ignore_ascii_case(app)).map(|(_, _, now)| now.clone())
+}
+
+/// What a follower says game capture is doing for a game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GameNow {
+    /// Recording it.
+    Hooked,
+    /// It needs it, but it can't be used on it (why).
+    Blocked(crate::HookBlocked),
+    /// It needs it, but it kept it out each time it was tried (see
+    /// [`HookFailures::given_up`]).
+    KeptOut,
+}
+
+/// Says what one follower's game capture is doing (see [`GAME_NOW`]) when
+/// that changes, and takes it back when the follower stops. Or a Window
+/// source's capture's, for its app (see [`WINDOW_GAME_NOW`]).
+struct GameNowSayer {
+    by: u64,
+    /// The app of the Window source it speaks for; none: the recording's
+    /// own picture's follower.
+    window: Option<String>,
+    said: Option<(usize, GameNow)>,
+}
+
+impl GameNowSayer {
+    fn new(by: u64) -> Self {
+        Self { by, window: None, said: None }
+    }
+
+    /// For a Window source recording `app`'s window.
+    fn for_window(by: u64, app: String) -> Self {
+        Self { by, window: Some(app), said: None }
+    }
+
+    fn say(&mut self, now: Option<(windows::Win32::Foundation::HWND, &str, GameNow)>) {
+        let key = now.as_ref().map(|(h, _, n)| (h.0 as usize, n.clone()));
+        if key == self.said {
+            return;
+        }
+        self.said = key;
+        // Named outside the lock: it asks Windows and reads the disk.
+        let status = now.map(|(h, exe, n)| crate::GameCaptureNow {
+            game: system::window_app_name(h, exe),
+            blocked: match n {
+                GameNow::Hooked => None,
+                GameNow::Blocked(why) => Some(why),
+                GameNow::KeptOut => Some(hook::kept_out(h)),
+            },
+        });
+        if let Some(app) = &self.window {
+            let mut said = WINDOW_GAME_NOW.lock().unwrap();
+            said.retain(|(b, _, _)| *b != self.by);
+            said.extend(status.map(|s| (self.by, app.clone(), s)));
+            return;
+        }
+        let mut slot = GAME_NOW.lock().unwrap();
+        match status {
+            Some(status) => *slot = Some((self.by, status)),
+            None if slot.as_ref().is_some_and(|(b, _)| *b == self.by) => *slot = None,
+            None => {}
+        }
+    }
+}
+
+impl Drop for GameNowSayer {
+    fn drop(&mut self) {
+        if self.window.is_some() {
+            WINDOW_GAME_NOW.lock().unwrap().retain(|(b, _, _)| *b != self.by);
+            return;
+        }
+        let mut slot = GAME_NOW.lock().unwrap();
+        if slot.as_ref().is_some_and(|(b, _)| *b == self.by) {
+            *slot = None;
+        }
+    }
+}
+
+/// How long a Window source waits to look for its window again, while it
+/// isn't open or its capture couldn't start.
+const LOOK_FOR_WINDOW: Duration = Duration::from_secs(3);
+
+/// Record app `app`'s main window for a Window source, into `latest`, till
+/// `stop`: with Windows' capture, or through the game capture hook where a
+/// game needs it, by the rules games and apps keeps for the window it
+/// records (see [`Video::follow_apps`]), as the source's Game capture switch
+/// says (`hook`, taken up as it changes), at `rate` (a packed
+/// [`d3d::CaptureRate`], which can change too). While the window isn't open,
+/// nothing: it's looked for every few seconds. One closed, or hidden away,
+/// is looked for again at once: it may be another.
+fn follow_window(gpu: &d3d::Gpu, app: &str, hook: &AtomicBool, latest: &Arc<d3d::Latest>, rate: &std::sync::atomic::AtomicU64, stop: &AtomicBool) {
+    let name = format!("window layer {app}");
+    let mut said = GameNowSayer::for_window(NEXT_FOLLOWER.fetch_add(1, Ordering::Relaxed), app.to_owned());
+    let mut current: Option<(windows::Win32::Foundation::HWND, WindowCapture)> = None;
+    let mut hooking = hook.load(Ordering::Relaxed);
+    let mut at = d3d::CaptureRate::unpack(rate.load(Ordering::Relaxed));
+    // Windows the hook failed on: Windows' capture for them till it's tried
+    // again.
+    let mut hook_failures = HookFailures::default();
+    // Windows' capture froze on the app: hooked from then on.
+    let mut frozen = false;
+    let mut sight = Sight::default();
+    // What tells how busy the game keeps the graphics card, asked for the
+    // first time it's needed (a fullscreen game in focus, watched).
+    let mut gpu_use: Option<Option<gpu::GpuUse>> = None;
+    // When to look for the window next, and why it couldn't be recorded the
+    // last time (said once each time it's another reason).
+    let mut look_at = Instant::now();
+    let mut failed: Option<String> = None;
+    while !stop.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        // Game capture turned on or off: the window's capture is planned
+        // again.
+        let on = hook.load(Ordering::Relaxed);
+        if on != hooking {
+            hooking = on;
+            current = None;
+        }
+        // Frame blending changed: Windows' capture takes the new rate as it
+        // runs; the hook's starts again at it.
+        let r = d3d::CaptureRate::unpack(rate.load(Ordering::Relaxed));
+        if r != at {
+            at = r;
+            let again = match &current {
+                Some((_, WindowCapture::Wgc(c, _))) => {
+                    c.set_rate(r);
+                    false
+                }
+                Some((_, WindowCapture::Hook(_))) => true,
+                None => false,
+            };
+            if again {
+                current = None;
+            }
+        }
+        let focused = system::foreground_window();
+        hook_failures.focus(focused.map(|h| h.0 as usize), now, |w| system::window_alive(windows::Win32::Foundation::HWND(w as _)));
+        // The hook stopped on a window that's still open: Windows' capture
+        // for it instead.
+        if let Some((h, WindowCapture::Hook(hooked))) = &current
+            && let Some(end) = hooked.ended()
+        {
+            if system::window_alive(*h) {
+                let launch = system::launch_of(*h);
+                hook_failures.failed(h.0 as usize, now, launch, end.kept_out);
+                let next = if hook_failures.given_up(launch) { "till the game starts again: it keeps the hook out" } else { "till it's tried again" };
+                eprintln!("{name}: the game capture hook stopped ({}); recording it with Windows' capture {next}", end.why);
+            }
+            current = None;
+        }
+        // Time to try the hook again on a window it failed on: its Windows'
+        // capture makes way.
+        if let Some((h, WindowCapture::Wgc(..))) = &current
+            && hook_failures.due(h.0 as usize, now)
+        {
+            eprintln!("{name}: trying the game capture hook again");
+            current = None;
+        }
+        // Windows' capture of a fullscreen game in focus gets nothing from
+        // it: it can't see the game (exclusive fullscreen, see `Sight`). The
+        // hook can.
+        let mut unseen = None;
+        match &current {
+            Some((h, WindowCapture::Wgc(capture, plan)))
+                if plan.watches() && !frozen && focused == Some(*h) && !system::window_hidden(*h) && system::covers_display(*h) =>
+            {
+                let meter = gpu_use.get_or_insert_with(gpu_meter);
+                if let Some(percent) = unseen_drawing(&mut sight, gpu, meter, *h, capture) {
+                    unseen = Some((percent, plan.blocked()));
+                }
+            }
+            _ => sight = Sight::default(),
+        }
+        if let Some((percent, blocked)) = unseen {
+            frozen = true;
+            match blocked {
+                Some(why) => eprintln!("{name}: drawing ({percent:.1}% of the graphics card) but Windows' capture has had nothing from it for {FROZEN:?}: exclusive fullscreen, but game capture can't be used on it ({why:?}); it stays as Windows' capture has it"),
+                None => {
+                    eprintln!("{name}: drawing ({percent:.1}% of the graphics card) but Windows' capture has had nothing from it for {FROZEN:?}: exclusive fullscreen; switching to the game capture hook");
+                    current = None;
+                }
+            }
+        }
+        // Its window closed (or hidden away: it may be another now), or its
+        // capture stopped: left out meanwhile, not its last picture, and
+        // looked for again at once.
+        if current.as_ref().is_some_and(|(h, c)| c.is_closed() || !system::window_alive(*h)) {
+            current = None;
+            latest.forget();
+            look_at = now;
+        }
+        if current.is_none() && now >= look_at {
+            let started = system::find_app_window(app).ok_or_else(|| anyhow::anyhow!("{app} isn't open")).and_then(|h| {
+                let (plan, why) = window_plan(app, h, &crate::GameHook { auto: hooking }, frozen, &hook_failures);
+                let with = if plan == hook::Plan::Hook { "the game capture hook" } else { "Windows' capture" };
+                WindowCapture::start(gpu, h, plan, latest, at).map(|c| (h, c, format!("recording it with {with} ({why})")))
+            });
+            match started {
+                Ok((h, capture, how)) => {
+                    eprintln!("{name}: {how}");
+                    failed = None;
+                    current = Some((h, capture));
+                }
+                Err(e) => {
+                    let why = format!("{e:#}");
+                    if failed.as_ref() != Some(&why) {
+                        eprintln!("{name}: {why}");
+                        failed = Some(why);
+                    }
+                    // Left out meanwhile, not its last picture.
+                    latest.forget();
+                    look_at = now + LOOK_FOR_WINDOW;
+                }
+            }
+        }
+        // What game capture is doing for the window.
+        said.say(match &current {
+            Some((h, WindowCapture::Hook(_))) => Some((*h, app, GameNow::Hooked)),
+            Some((h, WindowCapture::Wgc(_, hook::Plan::Blocked { why, needed }))) if *needed || frozen => Some((*h, app, GameNow::Blocked(why.clone()))),
+            _ => None,
+        });
+        let until = Instant::now() + Video::RESCAN;
+        while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -1051,36 +1493,36 @@ impl DisplayCapture {
         item: &windows::Graphics::Capture::GraphicsCaptureItem,
         monitor: windows::Win32::Graphics::Gdi::HMONITOR,
         latest: &Arc<d3d::Latest>,
-        fps: u32,
+        rate: d3d::CaptureRate,
         choice: crate::ScreenCapture,
         by: u64,
     ) -> Result<Self> {
         let (method, why) = dupl::choose(choice, gpu, monitor);
         if method == dupl::Method::Wgc {
             eprintln!("recording the display with Windows' capture ({why})");
-            return Self::wgc(gpu, item, monitor, latest, fps, by, false);
+            return Self::wgc(gpu, item, monitor, latest, rate, by, false);
         }
-        match Self::duplicate(gpu, monitor, latest, fps, by) {
+        match Self::duplicate(gpu, monitor, latest, rate, by) {
             Ok(c) => {
                 eprintln!("recording the display with Desktop Duplication ({why})");
                 Ok(c)
             }
             Err(e) => {
                 eprintln!("can't record the display with Desktop Duplication ({e:#}); using Windows' capture until it can");
-                Self::wgc(gpu, item, monitor, latest, fps, by, true)
+                Self::wgc(gpu, item, monitor, latest, rate, by, true)
             }
         }
     }
 
-    fn duplicate(gpu: &d3d::Gpu, monitor: windows::Win32::Graphics::Gdi::HMONITOR, latest: &Arc<d3d::Latest>, fps: u32, by: u64) -> Result<Self> {
-        let c = dupl::DuplCapture::start(gpu, monitor, latest, fps)?;
+    fn duplicate(gpu: &d3d::Gpu, monitor: windows::Win32::Graphics::Gdi::HMONITOR, latest: &Arc<d3d::Latest>, rate: d3d::CaptureRate, by: u64) -> Result<Self> {
+        let c = dupl::DuplCapture::start(gpu, monitor, latest, rate)?;
         set_in_use(by, crate::ScreenCaptureInUse { duplication: true, fell_back: false });
         Ok(DisplayCapture::Dupl(c))
     }
 
     /// Windows' capture, standing in for Desktop Duplication or not.
-    fn wgc(gpu: &d3d::Gpu, item: &windows::Graphics::Capture::GraphicsCaptureItem, monitor: windows::Win32::Graphics::Gdi::HMONITOR, latest: &Arc<d3d::Latest>, fps: u32, by: u64, stand_in: bool) -> Result<Self> {
-        let c = d3d::Capture::start(gpu, item, latest, d3d::Of::Display(monitor), fps)?;
+    fn wgc(gpu: &d3d::Gpu, item: &windows::Graphics::Capture::GraphicsCaptureItem, monitor: windows::Win32::Graphics::Gdi::HMONITOR, latest: &Arc<d3d::Latest>, rate: d3d::CaptureRate, by: u64, stand_in: bool) -> Result<Self> {
+        let c = d3d::Capture::start(gpu, item, latest, d3d::Of::Display(monitor), rate)?;
         set_in_use(by, crate::ScreenCaptureInUse { duplication: false, fell_back: stand_in });
         Ok(if stand_in { DisplayCapture::StandIn(c) } else { DisplayCapture::Wgc(c) })
     }
@@ -1125,18 +1567,19 @@ impl Video {
     /// How often to look at which app is in focus.
     const RESCAN: Duration = Duration::from_millis(100);
 
-    fn follow_apps(gpu: d3d::Gpu, latest: Arc<d3d::Latest>, list: AppList, fps: u32, away: Option<Arc<crate::StillImage>>) -> Self {
+    fn follow_apps(gpu: d3d::Gpu, latest: Arc<d3d::Latest>, list: AppList, rate: d3d::CaptureRate, away: Option<Arc<crate::StillImage>>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
         let thread = thread::spawn(move || {
             system::com_init();
             let mut config = AppsConfig::default();
+            let mut said = GameNowSayer::new(NEXT_FOLLOWER.fetch_add(1, Ordering::Relaxed));
             // The listed app last in focus: recorded until another one is.
             let mut active: Option<String> = None;
             let mut current: Option<(windows::Win32::Foundation::HWND, String, WindowCapture)> = None;
             // Windows the hook failed on (it couldn't load, or stopped): Windows'
-            // capture for them instead.
-            let mut hook_failed: std::collections::HashSet<usize> = Default::default();
+            // capture for them till it's tried again.
+            let mut hook_failures = HookFailures::default();
             // Apps Windows' capture froze on: hooked from then on.
             let mut frozen: std::collections::HashSet<String> = Default::default();
             let mut sight = Sight::default();
@@ -1162,6 +1605,11 @@ impl Video {
                 // The list may have changed: forget apps that left it.
                 let now = list.lock().unwrap().clone();
                 if now != config {
+                    // Game capture turned on or off: the window's capture is
+                    // planned again.
+                    if now.hook != config.hook {
+                        current = None;
+                    }
                     config = now;
                     let still = |a: &String| config.ids.iter().any(|x| x.eq_ignore_ascii_case(a));
                     if active.as_ref().is_some_and(|a| !still(a)) {
@@ -1174,15 +1622,26 @@ impl Video {
                 if let Some((_, app, _)) = &focused {
                     active = Some(app.clone());
                 }
+                hook_failures.focus(focused.as_ref().map(|(h, _, _)| h.0 as usize), Instant::now(), |w| system::window_alive(windows::Win32::Foundation::HWND(w as _)));
                 // The hook stopped on a window that's still open: Windows'
                 // capture for it instead.
                 if let Some((h, app, WindowCapture::Hook(hooked))) = &current
-                    && let Some(why) = hooked.ended()
+                    && let Some(end) = hooked.ended()
                 {
                     if system::window_alive(*h) {
-                        eprintln!("{app}: the game capture hook stopped ({why}); recording it with Windows' capture");
-                        hook_failed.insert(h.0 as usize);
+                        let launch = system::launch_of(*h);
+                        hook_failures.failed(h.0 as usize, Instant::now(), launch, end.kept_out);
+                        let next = if hook_failures.given_up(launch) { "till the game starts again: it keeps the hook out" } else { "till it's tried again" };
+                        eprintln!("{app}: the game capture hook stopped ({}); recording it with Windows' capture {next}", end.why);
                     }
+                    current = None;
+                }
+                // Time to try the hook again on a window it failed on: its
+                // Windows' capture makes way.
+                if let Some((h, app, WindowCapture::Wgc(..))) = &current
+                    && hook_failures.due(h.0 as usize, Instant::now())
+                {
+                    eprintln!("{app}: trying the game capture hook again");
                     current = None;
                 }
                 // Windows' capture of a fullscreen game in focus gets nothing
@@ -1190,28 +1649,28 @@ impl Video {
                 // `Sight`). The hook can.
                 let mut unseen = None;
                 match &current {
-                    Some((h, app, WindowCapture::Wgc(capture, true)))
-                        if focused.as_ref().is_some_and(|(f, _, _)| f == h) && !system::window_hidden(*h) && system::covers_display(*h) =>
+                    Some((h, app, WindowCapture::Wgc(capture, plan)))
+                        if plan.watches()
+                            && !frozen.contains(&app.to_lowercase())
+                            && focused.as_ref().is_some_and(|(f, _, _)| f == h)
+                            && !system::window_hidden(*h)
+                            && system::covers_display(*h) =>
                     {
-                        if let Some(percent) = drawing(&mut gpu_use, *h)
-                            && sight
-                                .unseen(&gpu, (h.0 as usize, system::window_place(*h)), Some(system::window_monitor(*h)), capture.since_last_frame())
-                                .is_some_and(|u| u > FROZEN)
-                        {
-                            if percent > DRAWING {
-                                unseen = Some((app.clone(), percent));
-                            } else {
-                                // Nothing to see: it doesn't draw.
-                                sight.look_later();
-                            }
+                        if let Some(percent) = unseen_drawing(&mut sight, &gpu, &mut gpu_use, *h, capture) {
+                            unseen = Some((app.clone(), percent, plan.blocked()));
                         }
                     }
                     _ => sight = Sight::default(),
                 }
-                if let Some((app, percent)) = unseen {
-                    eprintln!("{app}: drawing ({percent:.1}% of the graphics card) but Windows' capture has had nothing from it for {FROZEN:?}: exclusive fullscreen; switching to the game capture hook");
+                if let Some((app, percent, blocked)) = unseen {
                     frozen.insert(app.to_lowercase());
-                    current = None;
+                    match blocked {
+                        Some(why) => eprintln!("{app}: drawing ({percent:.1}% of the graphics card) but Windows' capture has had nothing from it for {FROZEN:?}: exclusive fullscreen, but game capture can't be used on it ({why:?}); it stays as Windows' capture has it"),
+                        None => {
+                            eprintln!("{app}: drawing ({percent:.1}% of the graphics card) but Windows' capture has had nothing from it for {FROZEN:?}: exclusive fullscreen; switching to the game capture hook");
+                            current = None;
+                        }
+                    }
                 }
                 // Keep the window being recorded while it's still the active
                 // app's, open, and shown (or focused): switching costs a moment,
@@ -1247,22 +1706,9 @@ impl Video {
                                 held = true;
                             }
                             Some((h, app)) => {
-                                let (mut plan, mut why) = hook::plan(&app, h, &config.hook);
-                                if plan == hook::Plan::Watch && frozen.contains(&app.to_lowercase()) {
-                                    plan = hook::Plan::Hook;
-                                }
-                                if plan == hook::Plan::Hook && hook_failed.contains(&(h.0 as usize)) {
-                                    plan = hook::Plan::Wgc;
-                                    why = "the hook failed on this window".into();
-                                }
+                                let (plan, why) = window_plan(&app, h, &config.hook, frozen.contains(&app.to_lowercase()), &hook_failures);
                                 eprintln!("recording {app} with {} ({why})", if plan == hook::Plan::Hook { "the game capture hook" } else { "Windows' capture" });
-                                let started = match plan {
-                                    hook::Plan::Hook => hook::HookCapture::start(&gpu, h, &latest, fps).map(WindowCapture::Hook),
-                                    p => d3d::window_item(h)
-                                        .and_then(|item| d3d::Capture::start(&gpu, &item, &latest, d3d::Of::Window(h), fps))
-                                        .map(|c| WindowCapture::Wgc(c, p == hook::Plan::Watch)),
-                                };
-                                match started {
+                                match WindowCapture::start(&gpu, h, plan, &latest, rate) {
                                     Ok(capture) => {
                                         latest.set_app(Some(app.clone()));
                                         active = Some(app.clone());
@@ -1308,6 +1754,14 @@ impl Video {
                         away_up = false;
                     }
                 }
+                // What game capture is doing for the window recorded.
+                said.say(match &current {
+                    Some((h, app, WindowCapture::Hook(_))) => Some((*h, app.as_str(), GameNow::Hooked)),
+                    Some((h, app, WindowCapture::Wgc(_, hook::Plan::Blocked { why, needed }))) if *needed || frozen.contains(&app.to_lowercase()) => {
+                        Some((*h, app.as_str(), GameNow::Blocked(why.clone())))
+                    }
+                    _ => None,
+                });
                 let until = Instant::now() + Self::RESCAN;
                 while Instant::now() < until && !stop2.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(20));
@@ -1333,7 +1787,7 @@ impl Video {
         item: windows::Graphics::Capture::GraphicsCaptureItem,
         monitor: windows::Win32::Graphics::Gdi::HMONITOR,
         first: DisplayCapture,
-        fps: u32,
+        rate: d3d::CaptureRate,
         settings: crate::GameHook,
         method: crate::ScreenCapture,
         by: u64,
@@ -1368,10 +1822,11 @@ impl Video {
             let mut hooked: Option<(windows::Win32::Foundation::HWND, String, hook::HookCapture)> = None;
             // How to capture each game window, worked out once.
             let mut plans: std::collections::HashMap<usize, hook::Plan> = Default::default();
-            let mut hook_failed: std::collections::HashSet<usize> = Default::default();
+            let mut hook_failures = HookFailures::default();
             let mut frozen: std::collections::HashSet<String> = Default::default();
             let mut sight = Sight::default();
             let mut gpu_use = gpu_meter();
+            let mut game_now = GameNowSayer::new(by);
             while !stop2.load(Ordering::Relaxed) {
                 // The display came back from going away, or as another (a
                 // monitor that slept, or was unplugged and plugged back in),
@@ -1438,38 +1893,48 @@ impl Video {
                 let game = system::foreground_app()
                     .filter(|f| f.main && !system::window_hidden(f.hwnd) && system::fullscreen_on(f.hwnd, monitor))
                     .map(|f| (f.hwnd, f.exe));
+                hook_failures.focus(game.as_ref().map(|(h, _)| h.0 as usize), Instant::now(), |w| system::window_alive(windows::Win32::Foundation::HWND(w as _)));
                 let plan = game.as_ref().map(|(h, exe)| {
-                    *plans.entry(h.0 as usize).or_insert_with(|| {
-                        let (plan, why) = hook::plan(exe, *h, &settings);
-                        eprintln!("{exe} fullscreen: {} ({why})", if plan == hook::Plan::Hook { "the game capture hook" } else { "the display's capture" });
-                        plan
-                    })
+                    plans
+                        .entry(h.0 as usize)
+                        .or_insert_with(|| {
+                            let (plan, why) = hook::plan(exe, *h, &settings);
+                            eprintln!("{exe} fullscreen: {} ({why})", if plan == hook::Plan::Hook { "the game capture hook" } else { "the display's capture" });
+                            plan
+                        })
+                        .clone()
                 });
                 // The hook stopped on a game that's still open: the display
                 // for it from now on.
                 if let Some((h, exe, capture)) = &hooked
-                    && let Some(why) = capture.ended()
+                    && let Some(end) = capture.ended()
                 {
                     if system::window_alive(*h) {
-                        eprintln!("{exe}: the game capture hook stopped ({why}); recording the display");
-                        hook_failed.insert(h.0 as usize);
+                        let launch = system::launch_of(*h);
+                        hook_failures.failed(h.0 as usize, Instant::now(), launch, end.kept_out);
+                        let next = if hook_failures.given_up(launch) { "till the game starts again: it keeps the hook out" } else { "till it's tried again" };
+                        eprintln!("{exe}: the game capture hook stopped ({}); recording the display {next}", end.why);
                     }
                     hooked = None;
                 }
-                let want = game.clone().filter(|(h, exe)| {
-                    let hook = plan == Some(hook::Plan::Hook) || plan == Some(hook::Plan::Watch) && frozen.contains(&exe.to_lowercase());
-                    hook && !hook_failed.contains(&(h.0 as usize))
-                });
+                let want = game.clone().filter(|(h, exe)| plan.as_ref().is_some_and(|p| p.hooks(frozen.contains(&exe.to_lowercase()))) && !hook_failures.holds_off(h.0 as usize, Instant::now()));
                 match &want {
                     Some((h, exe)) if hooked.as_ref().is_none_or(|(hh, ..)| hh != h) => {
-                        hooked = None;
-                        display = None;
-                        eprintln!("recording {exe} with the game capture hook while it's fullscreen");
-                        match hook::HookCapture::start(&gpu, *h, &latest, fps) {
-                            Ok(capture) => hooked = Some((*h, exe.clone(), capture)),
-                            Err(e) => {
-                                eprintln!("{exe}: can't start the game capture hook: {e:#}");
-                                hook_failed.insert(h.0 as usize);
+                        let launch = system::launch_of(*h);
+                        if hook_failures.given_up(launch) {
+                            // A window this run of the game made anew: it
+                            // kept the hook out already.
+                            hook_failures.failed(h.0 as usize, Instant::now(), launch, false);
+                        } else {
+                            hooked = None;
+                            display = None;
+                            eprintln!("recording {exe} with the game capture hook while it's fullscreen");
+                            match hook::HookCapture::start(&gpu, *h, &latest, rate) {
+                                Ok(capture) => hooked = Some((*h, exe.clone(), capture)),
+                                Err(e) => {
+                                    eprintln!("{exe}: can't start the game capture hook: {e:#}");
+                                    hook_failures.failed(h.0 as usize, Instant::now(), launch, false);
+                                }
                             }
                         }
                     }
@@ -1482,11 +1947,11 @@ impl Video {
                     && let Some(why) = c.ended()
                 {
                     eprintln!("desktop duplication stopped ({why}); recording the display with Windows' capture until it can start again");
-                    display = DisplayCapture::wgc(&gpu, &item, monitor, &latest, fps, by, true).map_err(|e| eprintln!("can't record the display: {e:#}")).ok();
+                    display = DisplayCapture::wgc(&gpu, &item, monitor, &latest, rate, by, true).map_err(|e| eprintln!("can't record the display: {e:#}")).ok();
                     retry.0 = Instant::now() + retry.1;
                 }
                 if hooked.is_none() && display.is_none() {
-                    match DisplayCapture::start(&gpu, &item, monitor, &latest, fps, method, by) {
+                    match DisplayCapture::start(&gpu, &item, monitor, &latest, rate, method, by) {
                         Ok(c) => {
                             if matches!(c, DisplayCapture::StandIn(_)) {
                                 retry.0 = Instant::now() + retry.1;
@@ -1501,7 +1966,7 @@ impl Video {
                 if let Some(DisplayCapture::StandIn(_)) = &display
                     && Instant::now() >= retry.0
                 {
-                    match DisplayCapture::duplicate(&gpu, monitor, &latest, fps, by) {
+                    match DisplayCapture::duplicate(&gpu, monitor, &latest, rate, by) {
                         Ok(c) => {
                             eprintln!("recording the display with Desktop Duplication again");
                             display = Some(c);
@@ -1519,8 +1984,8 @@ impl Video {
                 // a game that goes to the display past the compositor, issue
                 // #11). Desktop Duplication tells; for Windows' capture, one
                 // that looks now and then (see `Sight`).
-                match (&display, &game, plan) {
-                    (Some(capture), Some((h, exe)), Some(hook::Plan::Watch)) if !frozen.contains(&exe.to_lowercase()) => {
+                match (&display, &game, &plan) {
+                    (Some(capture), Some((h, exe)), Some(plan)) if plan.watches() && !frozen.contains(&exe.to_lowercase()) => {
                         if let Some(percent) = drawing(&mut gpu_use, *h) {
                             let (own, probe) = match capture {
                                 DisplayCapture::Dupl(c) => (c.since_last_picture(), None),
@@ -1528,7 +1993,11 @@ impl Video {
                             };
                             if sight.unseen(&gpu, (h.0 as usize, system::window_place(*h)), probe, own).is_some_and(|u| u > FROZEN) {
                                 if percent > DRAWING {
-                                    eprintln!("{exe}: drawing ({percent:.1}% of the graphics card) but the display's capture has had nothing from it for {FROZEN:?}: exclusive fullscreen; switching to the game capture hook");
+                                    let then = match plan {
+                                        hook::Plan::Blocked { why, .. } => format!("but game capture can't be used on it ({why:?}); it stays as the display has it"),
+                                        _ => "switching to the game capture hook".to_owned(),
+                                    };
+                                    eprintln!("{exe}: drawing ({percent:.1}% of the graphics card) but the display's capture has had nothing from it for {FROZEN:?}: exclusive fullscreen; {then}");
                                     frozen.insert(exe.to_lowercase());
                                 } else {
                                     // Nothing to see: it doesn't draw.
@@ -1539,6 +2008,15 @@ impl Video {
                     }
                     _ => sight = Sight::default(),
                 }
+                // What game capture is doing for the game in focus.
+                game_now.say(match (&hooked, &game, &plan) {
+                    (Some((h, exe, _)), ..) => Some((*h, exe.as_str(), GameNow::Hooked)),
+                    (None, Some((h, exe)), Some(hook::Plan::Blocked { why, needed })) if *needed || frozen.contains(&exe.to_lowercase()) => {
+                        Some((*h, exe.as_str(), GameNow::Blocked(why.clone())))
+                    }
+                    (None, Some((h, exe)), Some(p)) if p.hooks(frozen.contains(&exe.to_lowercase())) && hook_failures.given_up_on(h.0 as usize) => Some((*h, exe.as_str(), GameNow::KeptOut)),
+                    _ => None,
+                });
                 let until = Instant::now() + Self::RESCAN;
                 while Instant::now() < until && !stop2.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(20));
@@ -1557,12 +2035,14 @@ impl Video {
 }
 
 /// AAC-encode one track's PCM and pass the packets to the writer.
-fn spawn_aac(track: usize, mut enc: AacEncoder, rx: mpsc::Receiver<Vec<f32>>, out: Sender<writer::Command>) -> JoinHandle<()> {
+fn spawn_aac(track: usize, mut enc: AacEncoder, rx: mpsc::Receiver<TrackBlock>, out: Sender<writer::Command>) -> JoinHandle<()> {
     thread::spawn(move || {
         system::com_init();
-        while let Ok(pcm) = rx.recv() {
-            for packet in enc.push(&pcm) {
-                if out.send(writer::Command::Media(Media::Audio { track, packet })).is_err() {
+        let mut sound = TrackSound::default();
+        while let Ok(block) = rx.recv() {
+            sound.took(&block);
+            for packet in enc.push(&block.pcm) {
+                if out.send(writer::Command::Media(sound.media(track, packet))).is_err() {
                     return;
                 }
             }
@@ -1570,9 +2050,19 @@ fn spawn_aac(track: usize, mut enc: AacEncoder, rx: mpsc::Receiver<Vec<f32>>, ou
         // The mixer is done: what the encoder still holds is the last ~50 ms
         // of the recording.
         for packet in enc.finish() {
-            let _ = out.send(writer::Command::Media(Media::Audio { track, packet }));
+            let _ = out.send(writer::Command::Media(sound.media(track, packet)));
         }
     })
+}
+
+/// Start audio track `index` (`role`) for `source`, added while capturing:
+/// its encoder, and the writer told of it. Its sound goes to what's
+/// returned.
+fn start_track(index: usize, role: writer::Role, source: &AudioSource, out: &Sender<writer::Command>) -> Result<(TrackTx, JoinHandle<()>)> {
+    let enc = AacEncoder::new(AUDIO_BITRATE)?;
+    out.send(writer::Command::AddTrack(NewTrack { title: source.name.clone(), role, format: crate::mp4file::TrackFormat })).map_err(|_| anyhow::anyhow!("the writer has stopped"))?;
+    let (tx, rx) = mpsc::channel();
+    Ok((tx, spawn_aac(index, enc, rx, out.clone())))
 }
 
 // ---------------------------------------------------------------------------
@@ -1604,163 +2094,413 @@ fn spawn_aac(track: usize, mut enc: AacEncoder, rx: mpsc::Receiver<Vec<f32>>, ou
 ///
 /// Looks are taken a while after their time (at least `BLEND_LATE`, longer
 /// while pictures come in later), so that pictures noticed late still count.
+///
+/// One for each source the frames are made of (see [`Source`]): the
+/// recording's own capture, and each Display and Window source. The work
+/// follows the pictures each shows: a frame all of whose looks saw one
+/// picture is that picture, copied as it is (or not even copied, when the
+/// frame before was it too), so a still source costs nothing; and only a
+/// picture's own size is drawn (a window's, in a texture with room for the
+/// biggest display). Its draws are the pacer's [`quad::Quad`]'s, given to
+/// each call: one set of shaders for every source.
+///
+/// Each frame being made has an average of its own ([`Slot`]), taken as the
+/// frame's first look comes: one at a time blended evenly, two softly, and
+/// one more while another source's looks are behind this one's (each
+/// source's looks are kept halfway between its own pictures, a fraction of a
+/// look from another's, so one can start a frame before another has
+/// finished the one before).
+/// The size frame blending can average the recording's picture at: the output
+/// size when the screen isn't cropped, turned sideways, stretched past the
+/// frame, or fitted with `Fill`/`Stretch` onto a different shape, else the
+/// capture's full size.
+fn desired_blend_size(p: &crate::ScreenPlacement, content_size: (u32, u32), src_size: (u32, u32), out_size: (u32, u32)) -> (u32, u32) {
+    let same_shape = u64::from(content_size.0) * u64::from(out_size.1) == u64::from(content_size.1) * u64::from(out_size.0);
+    let can_shrink = p.crop.is_none()
+        && p.turns.is_multiple_of(2)
+        && p.rect[2] <= 1.0
+        && p.rect[3] <= 1.0
+        && (p.framing == crate::Framing::Fit || same_shape);
+    if can_shrink {
+        // Clamp to at least half each axis so single-tap bilinear sampling
+        // stays a proper 2x2 average (e.g. 4K -> 720p blends at 1080p and
+        // lets the video processor handle the rest).
+        let min_w = src_size.0.div_ceil(2).max(2);
+        let min_h = src_size.1.div_ceil(2).max(2);
+        (src_size.0.min(out_size.0.max(min_w)), src_size.1.min(out_size.1.max(min_h)))
+    } else {
+        src_size
+    }
+}
+
 struct FrameBlend {
-    quad: quad::Quad,
     gpu: d3d::Gpu,
-    /// The picture that's up: a copy of the capture's newest (for one it puts
-    /// up without queueing, a still), or one it handed over whole
-    /// (`Queued`); and its valid size.
-    own: Arc<d3d::Latest>,
-    own_view: windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
-    held_view: windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
-    /// Keeps a handed-over picture's texture from going away.
-    held_keep: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
-    held_size: (u32, u32),
-    /// The averages being made, as light (16-bit float, so faint ghosts and
-    /// dark colours keep their precision): one per frame open at once, by
-    /// its number (even and odd, blended softly). None with one look a
-    /// frame: the picture is copied as it is.
-    light: Vec<(windows::Win32::Graphics::Direct3D11::ID3D11RenderTargetView, windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView)>,
-    /// The finished frame, back in sRGB: the converter reads it.
+    /// Copies of the capture's newest picture, for one it puts up without
+    /// queueing (a still): two, taken in turn, so a frame being made keeps
+    /// the one its looks saw while the next comes up. Stored as typeless BGRA
+    /// with a hardware-sRGB view.
+    own: [(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView); 2],
+    next_own: usize,
+    /// The picture that's up: a copy (`own`) or one the capture handed over
+    /// whole (`Queued`).
+    held: Seen,
+    /// Dimensions of the capture's source textures (`own`, `Queued`, and `average`).
+    src_size: (u32, u32),
+    /// Dimensions of the float light averages (`Slot::light`), capped to the
+    /// output size when the screen placement allows it.
+    blend_size: (u32, u32),
+    /// Whether frames are blended (more than one look a frame), so each
+    /// average is made as light.
+    blending: bool,
+    /// The averages of the frames being made, and those let go of (kept
+    /// to make the next ones in).
+    slots: Vec<Slot>,
+    /// The one `average` is, as it is, if it's one picture (see `finish`).
+    copied: Option<u64>,
+    /// The finished frame, back in sRGB: the converter reads it. Kept at
+    /// `src_size` so `blend_size` can grow back to full size mid-recording
+    /// without rebuilding the converter.
     average: Arc<d3d::Latest>,
     target: windows::Win32::Graphics::Direct3D11::ID3D11RenderTargetView,
-    /// Per average: the looks' weight in it so far.
-    weight: [f32; 2],
-    /// Per average: the weight of looks at the picture that's up not added
-    /// yet: added in one draw when another comes up or the frame is done (a
-    /// game slower than the blend rate is seen several times in a row; one
-    /// draw each was a full-size pass per look).
-    pending: [f32; 2],
 }
+
+/// A picture a look can see: a number for each that's come up, its texture
+/// (kept from going away: a queued picture's), its hardware-sRGB view,
+/// and its valid size from the top left corner.
+#[derive(Clone)]
+struct Seen {
+    id: u64,
+    texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    srgb_view: windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView,
+    size: (u32, u32),
+}
+
+/// One frame's average being made ([`FrameBlend`]).
+struct Slot {
+    /// The frame (none: free for the next).
+    frame: Option<i64>,
+    /// The average as light (16-bit float, so faint ghosts and dark colours
+    /// keep their precision); none with one look a frame.
+    light: Option<(windows::Win32::Graphics::Direct3D11::ID3D11RenderTargetView, windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView)>,
+    /// The looks' weight in it so far, and the weight of looks at the
+    /// picture that's up not added yet: added in one draw when another
+    /// comes up or the frame is done (a game slower than the blend rate is
+    /// seen several times in a row; one draw each was a full-size pass per
+    /// look).
+    weight: f32,
+    pending: f32,
+    /// How much of it its pictures cover, from the top left corner (all
+    /// that's drawn of it), and the size of the picture its last look saw
+    /// (the frame's).
+    area: (u32, u32),
+    size: (u32, u32),
+    /// The picture its first look saw: all of them did, while nothing's
+    /// been mixed into it (`weight` is 0).
+    first: Option<Seen>,
+    /// With one look a frame, a copy of the picture its look saw, made once
+    /// another comes up before the frame is made (see `flush_slot`).
+    kept: Option<(windows::Win32::Graphics::Direct3D11::ID3D11Texture2D, windows::Win32::Graphics::Direct3D11::ID3D11ShaderResourceView)>,
+}
+
+/// The most frames made at once: two blended softly, and one more for
+/// another source's looks behind (see [`FrameBlend`]).
+const SLOTS_MOST: usize = 4;
 
 impl FrameBlend {
     /// `looks` a frame (one is timing alone: each frame the picture that was
-    /// up at its time), `open` frames made at once.
-    fn new(gpu: &d3d::Gpu, latest: &Arc<d3d::Latest>, looks: u32, open: usize) -> Result<Self> {
-        let average = d3d::Latest::new(gpu, latest.width, latest.height)?;
-        let own = d3d::Latest::new(gpu, latest.width, latest.height)?;
-        let own_view = quad::shader_view(gpu, &own.texture)?;
+    /// up at its time), blended at `latest`'s full size.
+    fn new(gpu: &d3d::Gpu, latest: &Arc<d3d::Latest>, looks: u32) -> Result<Self> {
+        Self::new_sized(gpu, latest, looks, (latest.width, latest.height))
+    }
+
+    /// As [`Self::new`], capping the float light averages to `max_size`.
+    fn new_sized(gpu: &d3d::Gpu, latest: &Arc<d3d::Latest>, looks: u32, max_size: (u32, u32)) -> Result<Self> {
         use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT};
+        let src_size = (latest.width, latest.height);
+        let blend_size = (src_size.0.min(max_size.0.max(2)), src_size.1.min(max_size.1.max(2)));
+        let average = d3d::Latest::new(gpu, src_size.0, src_size.1)?;
         let bind = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
-        let light = (0..if looks > 1 { open.clamp(1, 2) } else { 0 })
-            .map(|_| {
-                let t = gpu.texture(latest.width, latest.height, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT, bind, D3D11_USAGE_DEFAULT, 0)?;
-                Ok((quad::target_view(gpu, &t)?, quad::shader_view(gpu, &t)?))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let own = || -> Result<_> {
+            let t = gpu.texture(src_size.0, src_size.1, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_TYPELESS, bind, D3D11_USAGE_DEFAULT, 0)?;
+            let srgb_view = quad::shader_view_srgb(gpu, &t)?;
+            Ok((t, srgb_view))
+        };
+        let own = [own()?, own()?];
         Ok(Self {
-            light,
-            quad: quad::Quad::new(gpu)?,
             gpu: gpu.clone(),
-            held_view: own_view.clone(),
-            own_view,
+            held: Seen { id: 0, texture: own[0].0.clone(), srgb_view: own[0].1.clone(), size: src_size },
             own,
-            held_keep: None,
-            held_size: (latest.width, latest.height),
+            next_own: 0,
+            src_size,
+            blend_size,
+            blending: looks > 1,
+            slots: Vec::new(),
+            copied: None,
             target: quad::target_view(gpu, &average.texture)?,
             average,
-            weight: [0.0; 2],
-            pending: [0.0; 2],
         })
     }
 
-    /// Blend `looks` a frame from now on, `open` frames made at once: the
-    /// averages it needs made (or let go of), every frame being made
-    /// started again.
-    fn set_looks(&mut self, looks: u32, open: usize) -> Result<()> {
-        let want = if looks > 1 { open.clamp(1, 2) } else { 0 };
-        if self.light.len() != want {
-            use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT};
-            let bind = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
-            let (w, h) = (self.own.width, self.own.height);
-            self.light = (0..want)
-                .map(|_| {
-                    let t = self.gpu.texture(w, h, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT, bind, D3D11_USAGE_DEFAULT, 0)?;
-                    Ok((quad::target_view(&self.gpu, &t)?, quad::shader_view(&self.gpu, &t)?))
-                })
-                .collect::<Result<Vec<_>>>()?;
+    /// Change the size of the float light averages (when screen placement,
+    /// window shape, or stream size changes while recording): drops in-flight
+    /// slots and recreates them lazily (one or two repeated frames on a flip,
+    /// as with [`Self::set_looks`]). With one look a frame nothing is made at
+    /// that size, so nothing in flight is dropped.
+    fn set_blend_size(&mut self, max_size: (u32, u32)) {
+        let next = (self.src_size.0.min(max_size.0.max(2)), self.src_size.1.min(max_size.1.max(2)));
+        if next != self.blend_size {
+            self.blend_size = next;
+            if self.blending {
+                self.slots.clear();
+                self.copied = None;
+            }
         }
-        self.drop_all();
-        Ok(())
     }
 
-    /// Which average frame `k` is made in.
-    fn slot(&self, k: i64) -> usize {
-        k.rem_euclid(self.light.len().max(1) as i64) as usize
+    /// Blend `looks` a frame from now on: every frame being made started
+    /// again (its averages made anew if they're made another way).
+    fn set_looks(&mut self, looks: u32) {
+        if self.blending != (looks > 1) {
+            self.blending = looks > 1;
+            self.slots.clear();
+        }
+        self.drop_all();
+    }
+
+    /// Frame `k`'s average, if it's being made.
+    fn slot(&mut self, k: i64) -> Option<&mut Slot> {
+        self.slots.iter_mut().find(|s| s.frame == Some(k))
+    }
+
+    /// Frame `k`'s average, made (or taken from those let go of) if it
+    /// isn't being made. None if it can't be (no room on the graphics card,
+    /// or too many frames at once: its looks are let go of).
+    fn slot_for(&mut self, k: i64) -> Option<&mut Slot> {
+        if let Some(i) = self.slots.iter().position(|s| s.frame == Some(k)) {
+            return self.slots.get_mut(i);
+        }
+        let i = match self.slots.iter().position(|s| s.frame.is_none()) {
+            Some(i) => i,
+            None if self.slots.len() < SLOTS_MOST => {
+                let light = if self.blending {
+                    use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT};
+                    let bind = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
+                    let made = self
+                        .gpu
+                        .texture(
+                            self.blend_size.0,
+                            self.blend_size.1,
+                            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT,
+                            bind,
+                            D3D11_USAGE_DEFAULT,
+                            0,
+                        )
+                        .and_then(|t| {
+                            let rtv = quad::target_view(&self.gpu, &t)?;
+                            let srv = quad::shader_view(&self.gpu, &t)?;
+                            // Clear once so a first draw with weight 1 never multiplies uninitialised values by zero.
+                            unsafe { self.gpu.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]) };
+                            Ok((rtv, srv))
+                        });
+                    match made {
+                        Ok(l) => Some(l),
+                        Err(e) => {
+                            eprintln_later!("frame blending: {e:#}");
+                            return None;
+                        }
+                    }
+                } else {
+                    None
+                };
+                self.slots.push(Slot { frame: None, light, weight: 0.0, pending: 0.0, area: (0, 0), size: (0, 0), first: None, kept: None });
+                self.slots.len() - 1
+            }
+            None => return None,
+        };
+        let s = &mut self.slots[i];
+        (s.frame, s.weight, s.pending, s.first) = (Some(k), 0.0, 0.0, None);
+        Some(s)
     }
 
     /// The capture's newest picture is the one that's up now (copied).
-    fn hold(&mut self, latest: &d3d::Latest) {
-        self.flush();
-        unsafe { self.gpu.context.CopyResource(&self.own.texture, &latest.texture) };
-        self.held_view = self.own_view.clone();
-        self.held_keep = None;
-        self.held_size = latest.content();
+    fn hold(&mut self, quad: &quad::Quad, latest: &d3d::Latest) {
+        self.flush(quad);
+        latest.sync_texture();
+        let (texture, srgb_view) = self.own[self.next_own].clone();
+        self.next_own = (self.next_own + 1) % self.own.len();
+        unsafe { self.gpu.context.CopyResource(&texture, &latest.texture) };
+        self.held = Seen { id: self.held.id + 1, texture, srgb_view, size: latest.content() };
     }
 
     /// The same, for a picture the capture handed over whole.
-    fn hold_queued(&mut self, q: d3d::Queued) {
-        self.flush();
-        self.held_view = q.view;
-        self.held_keep = Some(q.texture);
-        self.held_size = q.size;
+    fn hold_queued(&mut self, quad: &quad::Quad, q: d3d::Queued) {
+        self.flush(quad);
+        self.held = Seen { id: self.held.id + 1, texture: q.texture, srgb_view: q.srgb_view, size: q.size };
     }
 
     /// Add a look at the picture that's up to frame `k`'s average, by `weight`.
     fn add(&mut self, k: i64, weight: f32) {
-        let i = self.slot(k);
-        self.pending[i] += weight;
+        let held = self.held.clone();
+        let dst = quad::fit_within(held.size.0, held.size.1, self.blend_size.0, self.blend_size.1);
+        if let Some(s) = self.slot_for(k) {
+            s.size = dst;
+            if s.weight + s.pending == 0.0 {
+                s.first = Some(held);
+            }
+            s.pending += weight;
+        }
     }
 
     /// No looks in frame `k` so far (no picture has come up yet).
     fn is_empty(&self, k: i64) -> bool {
-        let i = self.slot(k);
-        self.weight[i] + self.pending[i] == 0.0
+        self.slots.iter().find(|s| s.frame == Some(k)).is_none_or(|s| s.weight + s.pending == 0.0)
     }
 
-    /// Frame `k` is skipped: its looks are let go of unmixed, and its
-    /// average starts empty for the frame after next (the picture that's up
-    /// stays up).
+    /// Frame `k` is skipped: its looks are let go of unmixed (the picture
+    /// that's up stays up).
     fn drop_frame(&mut self, k: i64) {
-        let i = self.slot(k);
-        self.weight[i] = 0.0;
-        self.pending[i] = 0.0;
+        if let Some(s) = self.slot(k) {
+            s.frame = None;
+        }
     }
 
     /// Every frame being made is skipped.
     fn drop_all(&mut self) {
-        self.weight = [0.0; 2];
-        self.pending = [0.0; 2];
+        for s in &mut self.slots {
+            s.frame = None;
+        }
     }
 
-    /// Mix the looks at the picture that's up into the averages, at once.
-    fn flush(&mut self) {
-        for i in 0..2 {
-            let weight = std::mem::take(&mut self.pending[i]);
-            if weight == 0.0 {
-                continue;
+    /// Mix the looks at the picture that's up into the averages, at once
+    /// (another picture is coming up). When two blended frames are open at
+    /// once (soft blending), both are updated in a single draw.
+    fn flush(&mut self, quad: &quad::Quad) {
+        if self.blending {
+            let mut ready = [usize::MAX; 2];
+            let mut pending_total = 0usize;
+            let mut with_light = 0usize;
+            for (i, s) in self.slots.iter().enumerate() {
+                if s.frame.is_some() && s.pending > 0.0 {
+                    pending_total += 1;
+                    if s.light.is_some() {
+                        if with_light < 2 {
+                            ready[with_light] = i;
+                        }
+                        with_light += 1;
+                    }
+                }
             }
-            self.weight[i] += weight;
-            // Mixing in by its share of the total so far keeps it the average.
-            if let Some((target, _)) = self.light.get(i) {
-                self.quad.average_light(&self.gpu, target, (self.own.width, self.own.height), &self.held_view, weight / self.weight[i]);
+            if pending_total == 2 && with_light == 2 {
+                let (i0, i1) = (ready[0], ready[1]);
+                let dst = quad::fit_within(self.held.size.0, self.held.size.1, self.blend_size.0, self.blend_size.1);
+                let mut prep = |idx: usize| -> f32 {
+                    let s = &mut self.slots[idx];
+                    let w = std::mem::take(&mut s.pending);
+                    let first = s.weight == 0.0;
+                    s.weight += w;
+                    s.area = if first { dst } else { (s.area.0.max(dst.0), s.area.1.max(dst.1)) };
+                    w / s.weight
+                };
+                let w0 = prep(i0);
+                let w1 = prep(i1);
+                if let (Some((t0, _)), Some((t1, _))) = (&self.slots[i0].light, &self.slots[i1].light) {
+                    quad.average_light_srgb_dual(&self.gpu, t0, t1, self.blend_size, dst, &self.held.srgb_view, self.src_size, self.held.size, w0, w1);
+                }
+                return;
+            }
+        }
+        for i in 0..self.slots.len() {
+            self.flush_slot(quad, i);
+        }
+    }
+
+    /// The same for one frame's average (`slots[i]`). A frame made mixes in
+    /// only its own looks: the next frame's (a source ahead of another starts
+    /// it before this one is made) wait for the next picture, so a next frame
+    /// all of whose looks see this one is still this picture as it is.
+    fn flush_slot(&mut self, quad: &quad::Quad, i: usize) {
+        let (src_size, blend_size, held) = (self.src_size, self.blend_size, &self.held);
+        let s = &mut self.slots[i];
+        if s.frame.is_none() || s.pending <= 0.0 {
+            return;
+        }
+        let weight = std::mem::take(&mut s.pending);
+        let first = s.weight == 0.0;
+        s.weight += weight;
+        let dst = quad::fit_within(held.size.0, held.size.1, blend_size.0, blend_size.1);
+        s.area = if first { dst } else { (s.area.0.max(dst.0), s.area.1.max(dst.1)) };
+        if let Some((target, _)) = &s.light {
+            // Mixing in by its share of the total so far keeps it the average,
+            // letting the graphics card turn sRGB into light on sampling.
+            quad.average_light_srgb(&self.gpu, target, blend_size, dst, &held.srgb_view, src_size, held.size, weight / s.weight);
+        } else if !self.blending && s.first.as_ref().is_some_and(|f| f.id == held.id) {
+            // One look a frame: the picture it saw, copied. The capture's
+            // texture soon holds a later picture (its queue's are used in
+            // turn, `own` has two), and this frame may be made most of a
+            // frame later, once another source's look for it is in.
+            if s.kept.is_none() {
+                use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT};
+                let bind = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
+                match self
+                    .gpu
+                    .texture(src_size.0, src_size.1, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_TYPELESS, bind, D3D11_USAGE_DEFAULT, 0)
+                    .and_then(|t| Ok((quad::shader_view_srgb(&self.gpu, &t)?, t)))
+                {
+                    Ok((srgb_view, texture)) => s.kept = Some((texture, srgb_view)),
+                    Err(e) => eprintln_later!("frame timing: {e:#}"),
+                }
+            }
+            if let Some((texture, srgb_view)) = &s.kept {
+                let (w, h) = held.size;
+                let region = windows::Win32::Graphics::Direct3D11::D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+                unsafe { self.gpu.context.CopySubresourceRegion(texture, 0, 0, 0, 0, &held.texture, 0, Some(&region)) };
+                s.first = Some(Seen { id: held.id, texture: texture.clone(), srgb_view: srgb_view.clone(), size: held.size });
             }
         }
     }
 
-    /// Frame `k` is done: its average is ready for the converter, and starts
-    /// empty for the frame after next. Not for an empty one (see `is_empty`).
-    fn finish(&mut self, k: i64) {
-        self.flush();
-        let i = self.slot(k);
-        match self.light.get(i) {
-            Some((_, view)) => self.quad.from_light(&self.gpu, &self.target, (self.own.width, self.own.height), view),
-            // One look: the picture itself.
-            None => unsafe { self.gpu.context.CopyResource(&self.average.texture, self.held_keep.as_ref().unwrap_or(&self.own.texture)) },
-        }
-        self.average.mark_frame(self.held_size);
-        self.weight[i] = 0.0;
+    /// Frame `k` is done: its average is ready for the converter, and it's
+    /// let go of. Not for an empty one (see `is_empty`).
+    fn finish(&mut self, quad: &quad::Quad, k: i64) {
+        let Some(i) = self.slots.iter().position(|s| s.frame == Some(k)) else { return };
+        let s = &self.slots[i];
+        // One look a frame: the picture it saw, as it is. Or every look saw
+        // the picture that's up, none's mixed in yet: that, as it is, no
+        // blending to do. Copied 1:1 into `average` (which has room for full
+        // capture size), unless the frame before was it too. Blending, it's
+        // shrunk to the blended frames' size as they are (filtered as light):
+        // frames of one picture and of several then come out alike, to the
+        // converter and to a stream averaging them together.
+        let one = if !self.blending { s.first.clone() } else { s.first.clone().filter(|_| s.weight == 0.0 && s.pending > 0.0) };
+        let shown = match one {
+            Some(seen) => {
+                let dst = if self.blending { quad::fit_within(seen.size.0, seen.size.1, self.blend_size.0, self.blend_size.1) } else { seen.size };
+                if self.copied != Some(seen.id) {
+                    if dst == seen.size {
+                        let (w, h) = seen.size;
+                        let region = windows::Win32::Graphics::Direct3D11::D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+                        unsafe { self.gpu.context.CopySubresourceRegion(&self.average.texture, 0, 0, 0, 0, &seen.texture, 0, Some(&region)) };
+                    } else {
+                        quad.to_srgb_scaled(&self.gpu, &self.target, self.src_size, dst, &seen.srgb_view, self.src_size, seen.size);
+                    }
+                    self.copied = Some(seen.id);
+                }
+                dst
+            }
+            None => {
+                self.flush_slot(quad, i);
+                let s = &self.slots[i];
+                if let Some((_, view)) = &s.light {
+                    quad.to_srgb_into(&self.gpu, &self.target, self.src_size, view, self.blend_size, s.area);
+                }
+                self.copied = None;
+                s.size
+            }
+        };
+        self.average.mark_frame(shown);
+        self.slots[i].frame = None;
     }
+
 }
 
 /// How long after a frame's time it's made: the game capture knows a picture
@@ -1829,25 +2569,31 @@ impl Lateness {
 /// (16).
 const MAX_BEHIND: f64 = 0.25;
 
-struct BlendPacer {
-    t0: f64,
-    /// Frames a second.
-    fps: u32,
-    /// Seconds between looks (one over the blend rate), and looks per frame.
-    step: f64,
-    looks: i64,
-    /// Look `m` is at `t0 + phase + (m + 0.5) * step`; frame `k`'s own time
-    /// is looks `k * looks` to `(k + 1) * looks - 1`.
+/// One picture the frames are made of, blended and timed on its own (its
+/// [`FrameBlend`]): the recording's own capture, or a Display or Window
+/// source's (`crate::LayerSource::frame_blended`). Its looks take the
+/// picture it had up at their time, and are kept halfway between its own
+/// pictures (its `phase`): two sources' pictures needn't come at the same
+/// times (a 240 Hz display beside a 540 Hz one, a window that draws when it
+/// likes), so each is locked to its own. Every source's frame `k` is made of
+/// its looks `k * looks` on, each source's a fraction of a look apart.
+struct Source {
+    /// Its layer (`crate::Layer::id`; 0 is the recording's own capture).
+    id: u64,
+    /// What it is, for the log.
+    name: String,
+    latest: Arc<d3d::Latest>,
+    blend: FrameBlend,
+    /// Whether the frames show it, so its looks are added: a source taken
+    /// out of the scene is let go of, but the recording's own capture goes
+    /// on, its looks unadded, while the scene doesn't show it.
+    shown: bool,
+    /// Its look `m` is at `t0 + phase + (m + 0.5) * step` (see
+    /// `crate::shutter::follow_picture`), and its next look to take.
     phase: f64,
-    /// A picture the capture timed has come up (it set `phase`).
-    timed: bool,
-    /// Which frames each look counts toward.
-    shutter: crate::shutter::Shutter,
-    /// The next look to take.
     next: i64,
-    /// The last frame done (made, skipped or empty): later looks don't count
-    /// toward it.
-    closed: i64,
+    /// A picture its capture timed has come up (it set `phase`).
+    timed: bool,
     /// The picture that's up (a number for each, to count different ones),
     /// and the one the last look took.
     held: Option<u64>,
@@ -1855,11 +2601,131 @@ struct BlendPacer {
     last_taken: Option<u64>,
     /// Different pictures in the frame's own time so far.
     different: u32,
+    /// Changes put up some other way than queued (a still), as last seen.
+    others: u64,
+    /// Its pictures a second, lately (which source's are told, see
+    /// `BlendPacer::told`).
+    rate: Rate,
+    stats: SourceStats,
+}
+
+impl Source {
+    /// Its looks from look `next` on, starting at `phase`.
+    fn new(id: u64, name: String, latest: Arc<d3d::Latest>, blend: FrameBlend, phase: f64, next: i64) -> Self {
+        Self {
+            id,
+            name,
+            others: latest.others(),
+            latest,
+            blend,
+            shown: true,
+            phase,
+            next,
+            timed: false,
+            held: None,
+            pictures: 0,
+            last_taken: None,
+            different: 0,
+            rate: Rate::default(),
+            stats: SourceStats::new(),
+        }
+    }
+
+    /// Frame `k` is done: its blend made. One no look saw a picture of (it's
+    /// just been shown, or put in the scene) is its newest picture, as it
+    /// is; one whose capture has nothing to show (a window that closed)
+    /// leaves it out (a Display or Window source's: the recording's own
+    /// always has a picture).
+    fn finish(&mut self, quad: &quad::Quad, k: i64) {
+        if self.id != 0 && !self.latest.has_frame() {
+            self.blend.drop_frame(k);
+            self.blend.average.forget();
+            return;
+        }
+        if self.blend.is_empty(k) {
+            if self.held.is_none() {
+                self.hold_newest(quad);
+            }
+            if self.held.is_none() {
+                return;
+            }
+            self.blend.add(k, 1.0);
+        }
+        self.blend.finish(quad, k);
+    }
+
+    /// Its capture's newest picture is the one that's up (it's just come
+    /// into the frames, with no picture of its own yet), if it has one.
+    fn hold_newest(&mut self, quad: &quad::Quad) {
+        if self.latest.has_frame() {
+            self.blend.hold(quad, &self.latest);
+            self.pictures += 1;
+            self.held = Some(self.pictures);
+        }
+    }
+}
+
+/// A source's pictures a second, as of the last whole second.
+#[derive(Default)]
+struct Rate {
+    since: f64,
+    count: u32,
+    last: u32,
+}
+
+impl Rate {
+    /// A picture came at `now`.
+    fn note(&mut self, now: f64) {
+        if now - self.since >= 1.0 {
+            self.last = if now - self.since < 2.0 { self.count } else { 0 };
+            (self.since, self.count) = (now, 0);
+        }
+        self.count += 1;
+    }
+
+    /// Pictures in the last whole second, as of `now` (or so far, before one's gone by).
+    fn per_second(&self, now: f64) -> u32 {
+        match now - self.since {
+            gone if gone >= 2.0 => 0,
+            gone if gone >= 1.0 => self.count,
+            _ => self.last.max(self.count),
+        }
+    }
+}
+
+struct BlendPacer {
+    t0: f64,
+    /// Frames a second, and the recording's output size.
+    fps: u32,
+    out_size: (u32, u32),
+    /// Seconds between looks (one over the blend rate), and looks per frame.
+    step: f64,
+    looks: i64,
+    /// Which frames each look counts toward.
+    shutter: crate::shutter::Shutter,
+    /// The last frame done (made, skipped or empty): later looks don't count
+    /// toward it. A frame's done once every source has taken its looks.
+    closed: i64,
+    /// What the frames are made of: the recording's own capture first, then
+    /// each Display and Window source that shows (see [`Source`]).
+    sources: Vec<Source>,
+    /// The source whose pictures how the capture keeps up tells
+    /// (`crate::blend_sources`): the recording's own capture while the
+    /// scene shows it, else the one showing the most pictures.
+    told: u64,
+    /// Draws every source's blends.
+    quad: quad::Quad,
+    /// Rung by every shown source's capture when a picture comes.
+    bell: Arc<d3d::Bell>,
+    /// Where the recording's own capture goes in the frame (hidden: the
+    /// scene doesn't show it).
+    screen: crate::SharedScreen,
+    /// A frame was made since the sources last followed the layers.
+    follow_due: bool,
     /// How late pictures come in, lately.
     lateness: Lateness,
-    blend: FrameBlend,
     converter: d3d::Converter,
-    encoder: h264::Encoder,
+    encoder: encode::Encoder,
     preview: d3d::Previewer,
     /// The other layers' pictures, followed each frame.
     feeds: Option<Arc<layers::Feeds>>,
@@ -1986,9 +2852,9 @@ impl EncodeDiag {
             return;
         }
         use std::sync::atomic::Ordering::Relaxed;
-        let held_max = h264::HELD_MAX_US.swap(0, Relaxed) as f64 / 1000.0;
-        let held_n = h264::HELD_N.swap(0, Relaxed).max(1);
-        let held_avg = h264::HELD_SUM_US.swap(0, Relaxed) as f64 / 1000.0 / held_n as f64;
+        let held_max = encode::HELD_MAX_US.swap(0, Relaxed) as f64 / 1000.0;
+        let held_n = encode::HELD_N.swap(0, Relaxed).max(1);
+        let held_avg = encode::HELD_SUM_US.swap(0, Relaxed) as f64 / 1000.0 / held_n as f64;
         if self.verbose || self.pool_empty + self.queue_full + self.caught_up > 0 {
             self.gpu_ms.sort_by(f64::total_cmp);
             let pct = |p: f64| self.gpu_ms.get(((self.gpu_ms.len() as f64 - 1.0) * p).round() as usize).copied().unwrap_or(f64::NAN);
@@ -2026,13 +2892,27 @@ impl BlendPacer {
         (self.lateness.worst(host_now()) * 1.2 + 0.002).clamp(BLEND_LATE, BLEND_LATE_MAX)
     }
 
-    fn look_time(&self, m: i64) -> f64 {
-        self.t0 + self.phase + (m as f64 + 0.5) * self.step
+    /// When source `i`'s look `m` is.
+    fn look_time(&self, i: usize, m: i64) -> f64 {
+        self.t0 + self.sources[i].phase + (m as f64 + 0.5) * self.step
     }
 
-    /// When the next frame to make is done: its last look.
+    /// When frame `k` is done: every source's last look for it.
+    fn frame_done_at(&self, k: i64) -> f64 {
+        let last = self.shutter.last_look(k);
+        (0..self.sources.len()).map(|i| self.look_time(i, last)).fold(f64::MIN, f64::max)
+    }
+
+    /// When the next frame to make is done.
     fn frame_end(&self) -> f64 {
-        self.look_time(self.shutter.last_look(self.closed + 1))
+        self.frame_done_at(self.closed + 1)
+    }
+
+    /// Whether frames are made: once the recording's own capture has its
+    /// first picture (taken in, or there while the scene doesn't show it).
+    fn started(&self) -> bool {
+        let main = &self.sources[0];
+        main.held.is_some() || main.latest.has_frame()
     }
 
     /// Fallen more than `MAX_BEHIND` behind `t` (what looks are taken up
@@ -2043,16 +2923,20 @@ impl BlendPacer {
         if behind < MAX_BEHIND {
             return;
         }
-        // The first look not due yet, and its frame.
-        let due = ((t - self.t0 - self.phase) / self.step - 0.5).ceil() as i64;
+        // The first look not due yet (by the recording's own capture's),
+        // and its frame.
+        let due = ((t - self.t0 - self.sources[0].phase) / self.step - 0.5).ceil() as i64;
         let (frame, _) = self.shutter.split(due);
         let missed = frame - (self.closed + 1);
-        self.next = self.shutter.first_look(frame);
         self.closed = frame - 1;
-        self.different = 0;
-        self.blend.drop_all();
+        let first = self.shutter.first_look(frame);
+        for s in &mut self.sources {
+            s.next = first;
+            s.different = 0;
+            s.blend.drop_all();
+        }
         // Before the first picture, no frames would have been made.
-        if self.held.is_some() {
+        if self.started() {
             skipped(&mut self.dropped, missed as u64);
             self.stats.caught_up(missed as u32, behind);
             self.diag.caught_up += missed as u32;
@@ -2061,29 +2945,31 @@ impl BlendPacer {
 
     /// Blend `looks` a frame from the next frame on, weighed by `shape`:
     /// the frame under way is made from the looks it gets from now (at the
-    /// new rate), and the looks lock onto the pictures again.
+    /// new rate), and each source's looks lock onto its pictures again. Its
+    /// averages are made as frames come (see [`FrameBlend`]).
     fn change_blend(&mut self, looks: u32, shape: BlendShape) {
         let looks = looks.max(1);
         let shutter = crate::shutter::Shutter::new(looks, shape);
         if looks as i64 == self.looks && shutter == self.shutter {
             return;
         }
-        if let Err(e) = self.blend.set_looks(looks, shutter.frames_open()) {
-            eprintln_later!("frame blending couldn't change: {e:#}");
-            return;
+        for s in &mut self.sources {
+            s.blend.set_looks(looks);
         }
         let k = self.closed + 1;
         self.looks = looks as i64;
         self.step = 1.0 / (self.fps.max(1) * looks) as f64;
         self.shutter = shutter;
         // Frame `k`'s own time is where it was: looks `k * looks` on, at
-        // the new step. The first picture the capture times puts them
-        // halfway between pictures again.
-        self.phase = 0.0;
-        self.timed = false;
-        self.next = self.shutter.first_look(k);
-        self.different = 0;
+        // the new step. The first picture each capture times puts its
+        // looks halfway between its pictures again.
+        let first = self.shutter.first_look(k);
+        for s in &mut self.sources {
+            (s.phase, s.timed, s.next, s.different) = (0.0, false, first, 0);
+        }
+        self.follow_due = true;
         crate::blending(self.fps, looks);
+        self.say_sources();
         eprintln_later!("{}", if looks > 1 { format!("frame blending: {looks} looks a frame from now on") } else { "frame blending: off from now on".to_owned() });
     }
 
@@ -2106,48 +2992,172 @@ impl BlendPacer {
         });
     }
 
-    /// Take every look before `t`: each sees the picture that's up.
+    /// The Display and Window sources that show now, each blended on its
+    /// own: one that's come into the frames (shown, put in the scene, or
+    /// another display or window now) gets its blend, starting from its
+    /// newest picture; one that's gone is let go of. Then whether the scene
+    /// shows the recording's own capture, and whose pictures are told.
+    /// Once a frame, between pictures, never while one's being taken in
+    /// (the sources keep their places in the list meanwhile).
+    fn follow_layers(&mut self) {
+        let placement = *self.screen.lock().unwrap();
+        let Some(feeds) = self.feeds.clone() else { return };
+        let want = feeds.frame_blended();
+        let mut i = 1;
+        while i < self.sources.len() {
+            let s = &self.sources[i];
+            if want.iter().any(|(id, latest, _)| *id == s.id && Arc::ptr_eq(latest, &s.latest)) {
+                i += 1;
+                continue;
+            }
+            let s = self.sources.remove(i);
+            eprintln_later!("frame blending: {} isn't shown, no longer blended", s.name);
+            self.let_go(s);
+        }
+        for (id, latest, name) in want {
+            if self.sources.iter().any(|s| s.id == id) {
+                continue;
+            }
+            match FrameBlend::new(&self.sources[0].blend.gpu, &latest, self.looks as u32) {
+                Ok(blend) => {
+                    latest.set_source(id);
+                    latest.set_bell(Some(self.bell.clone()));
+                    latest.set_wants_queue(true);
+                    feeds.set_blend(id, Some(blend.average.clone()));
+                    // Its looks from the frame under way, where the
+                    // recording's own capture's are, till its first picture
+                    // puts them halfway between its own.
+                    let main = &self.sources[0];
+                    let mut s = Source::new(id, name, latest, blend, main.phase, main.next);
+                    s.hold_newest(&self.quad);
+                    eprintln_later!("frame blending: {} shown, blended on its own", s.name);
+                    self.sources.push(s);
+                }
+                Err(e) => eprintln_later!("frame blending of {name}: {e:#}"),
+            }
+        }
+        // The recording's own capture, while the scene shows it: else its
+        // looks would be blended for nothing, and its pictures copied for
+        // the blend for nothing (all of a 540 Hz display's, while anything
+        // on it moves), each waking the pacer (which, measured, made
+        // another display's pictures come in less evenly). It goes on
+        // meanwhile, so it shows again at once, from its newest picture.
+        let main_shown = feeds.layers().iter().any(|l| matches!(l.source, crate::LayerSource::Main)) && !placement.hidden;
+        let main = &mut self.sources[0];
+        if main.shown != main_shown {
+            main.shown = main_shown;
+            main.different = 0;
+            main.latest.set_wants_queue(main_shown);
+            main.latest.set_bell(main_shown.then(|| self.bell.clone()));
+            if main_shown {
+                main.hold_newest(&self.quad);
+            } else {
+                drop(main.latest.drain_queue());
+            }
+        }
+        // Whose pictures are told: the recording's own capture's while it
+        // shows, else those of the source showing the most (the first of
+        // those showing as many).
+        let now = host_now();
+        let busiest = self.sources[1..].iter().fold(None::<&Source>, |b, s| if b.is_some_and(|b| b.rate.per_second(now) >= s.rate.per_second(now)) { b } else { Some(s) });
+        self.told = if main_shown { 0 } else { busiest.map_or(0, |s| s.id) };
+        self.say_sources();
+    }
+
+    /// A Display or Window source the frames don't show anymore: its
+    /// capture's pictures aren't queued for it, and frames draw it from its
+    /// newest picture.
+    fn let_go(&self, s: Source) {
+        s.latest.set_wants_queue(false);
+        s.latest.set_bell(None);
+        drop(s.latest.drain_queue());
+        if let Some(f) = &self.feeds {
+            f.set_blend(s.id, None);
+        }
+    }
+
+    /// Which sources the looks are at, and whose pictures are told, for how
+    /// the capture keeps up (`crate::health`).
+    fn say_sources(&self) {
+        crate::blend_sources(self.sources.iter().filter(|s| s.shown).count(), self.told);
+    }
+
+    /// Take every look before `t`, each source's: each sees the picture it
+    /// has up. Then the frames every source has taken its looks for are made.
     fn look_until(&mut self, t: f64) {
+        for i in 0..self.sources.len() {
+            self.take_looks(i, t);
+        }
+        self.close_done();
+        self.stats.log(&mut self.sources, self.looks as u32, self.told);
+    }
+
+    /// Take source `i`'s looks before `t`.
+    fn take_looks(&mut self, i: usize, t: f64) {
         let mut burst = 0;
-        while self.look_time(self.next) < t && burst < 10_000 {
-            self.look();
+        while self.look_time(i, self.sources[i].next) < t && burst < 10_000 {
+            self.look(i);
             burst += 1;
         }
     }
 
-    fn look(&mut self) {
-        let (first, weights) = self.shutter.split(self.next);
-        if let Some(id) = self.held {
+    /// Source `i`'s next look: the picture it has up, added to the frames
+    /// the look counts toward, if the frames show it.
+    fn look(&mut self, i: usize) {
+        let (looks, closed) = (self.looks, self.closed);
+        let s = &mut self.sources[i];
+        let (first, weights) = self.shutter.split(s.next);
+        if s.shown
+            && let Some(id) = s.held
+        {
             for (k, weight) in [(first, weights[0]), (first + 1, weights[1])] {
-                if k > self.closed && weight > 0.0 {
-                    self.blend.add(k, weight);
+                if k > closed && weight > 0.0 {
+                    s.blend.add(k, weight);
                 }
             }
-            if self.last_taken != Some(id) {
-                self.different += 1;
-                self.last_taken = Some(id);
+            if s.last_taken != Some(id) {
+                s.different += 1;
+                s.last_taken = Some(id);
             }
         }
-        self.next += 1;
-        if self.next % self.looks == 0 {
-            let different = std::mem::take(&mut self.different);
-            if self.held.is_some() {
-                self.stats.frame(different, self.looks as u32);
+        s.next += 1;
+        if s.next % looks == 0 {
+            let different = std::mem::take(&mut s.different);
+            if s.shown && s.held.is_some() {
+                s.stats.frame(different, looks as u32);
             }
         }
-        // The frames no later look counts toward are done.
-        let (first, _) = self.shutter.split(self.next);
+    }
+
+    /// The frames no source's later looks count toward are done: made.
+    fn close_done(&mut self) {
+        let Some(next) = self.sources.iter().map(|s| s.next).min() else { return };
+        let (first, _) = self.shutter.split(next);
         while self.closed < first - 1 {
             self.close(self.closed + 1);
         }
     }
 
+    /// The size the recording's own capture is blended at, for the screen's
+    /// placement the converter is about to use (see `desired_blend_size`).
+    /// Right before a frame is made: a placement that changed since (a crop
+    /// or zoom put on by a scene switch) never meets a frame blended small.
+    fn follow_blend_size(&mut self) {
+        let placement = *self.screen.lock().unwrap();
+        let need_size = self.stream.iter().fold(self.out_size, |(w, h), s| (w.max(s.size.0), h.max(s.size.1)));
+        let main = &mut self.sources[0];
+        let by_latest = desired_blend_size(&placement, main.latest.content(), main.blend.src_size, need_size);
+        let by_held = desired_blend_size(&placement, main.blend.held.size, main.blend.src_size, need_size);
+        main.blend.set_blend_size((by_latest.0.max(by_held.0), by_latest.1.max(by_held.1)));
+    }
+
     /// Frame `k` is done: encode it.
     fn close(&mut self, k: i64) {
         self.closed = k;
+        self.follow_due = true;
         let started = Instant::now();
-        let late = host_now() - self.look_time(self.shutter.last_look(k));
-        if self.blend.is_empty(k) {
+        let late = host_now() - self.frame_done_at(k);
+        if !self.started() {
             return;
         }
         let mut steps = CloseSteps::default();
@@ -2167,9 +3177,10 @@ impl BlendPacer {
         // frames wants every one, else those at its frames' times.
         let blending = self.looks > 1;
         let streams_want = self.stream.iter().any(|s| s.wants(k, blending));
+        self.follow_blend_size();
         match self.encoder.pool.take() {
             Some(slot) => {
-                self.blend.finish(k);
+                self.finish_sources(k);
                 steps.blend = took();
                 let converted = self.converter.convert(slot);
                 steps.convert = took();
@@ -2194,18 +3205,21 @@ impl BlendPacer {
             // takes it.
             None => {
                 if streams_want {
-                    self.blend.finish(k);
+                    self.finish_sources(k);
                 } else {
-                    self.blend.drop_frame(k);
+                    for s in &mut self.sources {
+                        s.blend.drop_frame(k);
+                    }
                 }
                 skipped(&mut self.dropped, 1);
                 self.diag.pool_empty += 1;
             }
         }
         if streams_want {
-            let content = self.blend.average.content();
+            let main = &self.sources[0].blend;
+            let content = main.average.content();
             for s in &mut self.stream {
-                s.frame(&self.blend.gpu, k, blending, content);
+                s.frame(&main.gpu, k, blending, content);
             }
         }
         let _ = took();
@@ -2213,58 +3227,156 @@ impl BlendPacer {
             eprintln_later!("preview: {e:#}");
         }
         steps.preview = took();
-        self.diag.frame(&self.blend.gpu, late, started.elapsed(), steps);
+        self.diag.frame(&self.sources[0].blend.gpu, late, started.elapsed(), steps);
     }
 
-    /// A new picture came up at `at`: the looks before it saw the one before.
-    /// Then the looks move toward halfway between pictures.
-    fn arrive(&mut self, at: f64, picture: Option<d3d::Queued>, latest: &d3d::Latest) {
-        crate::count_picture();
+    /// Frame `k` made of each source the frames show; the looks of one they
+    /// don't (the recording's own capture, out of the scene) let go of.
+    fn finish_sources(&mut self, k: i64) {
+        for s in &mut self.sources {
+            if s.shown {
+                s.finish(&self.quad, k);
+            } else {
+                s.blend.drop_frame(k);
+            }
+        }
+    }
+
+    /// Every source's pictures that came up since, in the order they did,
+    /// each taken in as it came (see `arrive`). A source's own pictures go
+    /// in the order its capture had them, whatever their times say.
+    fn take_pictures(&mut self) {
         let now = host_now();
-        self.lateness.note(now, now - at);
-        self.stats.wait = self.stats.wait.max(self.wait());
-        if at < self.look_time(self.next - 1) {
-            self.stats.late += 1;
-            crate::count_missed(1);
+        let mut came: Vec<(f64, usize, Option<d3d::Queued>)> = Vec::new();
+        for (i, s) in self.sources.iter_mut().enumerate() {
+            let mut last = f64::MIN;
+            for q in s.latest.drain_queue() {
+                last = last.max(q.at);
+                came.push((last, i, Some(q)));
+            }
+            // Put up some other way (a still): taken from the capture.
+            let others = s.latest.others();
+            if others != s.others {
+                s.others = others;
+                came.push((now.max(last), i, None));
+            }
         }
-        self.look_until(at);
-        // Pictures belong on whole steps of the looks (halfway between two);
-        // the first the capture timed puts them there.
-        let first = picture.is_some() && !self.timed;
-        self.timed |= picture.is_some();
-        self.phase = crate::shutter::follow_picture(self.phase, self.step, at - self.t0, first);
+        came.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (at, i, picture) in came {
+            self.arrive(i, at, picture);
+        }
+    }
+
+    /// A new picture of source `i` came up at `at`: its looks before it saw
+    /// the one before. Then its looks move toward halfway between its
+    /// pictures.
+    fn arrive(&mut self, i: usize, at: f64, picture: Option<d3d::Queued>) {
+        let (id, shown) = (self.sources[i].id, self.sources[i].shown);
+        let now = host_now();
+        // Only a source that shows is waited for and counted.
+        if shown {
+            crate::count_picture_of(id);
+            self.lateness.note(now, now - at);
+            self.stats.wait = self.stats.wait.max(self.wait());
+            if at < self.look_time(i, self.sources[i].next - 1) {
+                self.sources[i].stats.late += 1;
+                crate::count_missed_of(id, 1);
+            }
+        }
+        self.take_looks(i, at);
+        self.close_done();
+        // Pictures belong on whole steps of its looks (halfway between
+        // two); the first its capture timed puts them there.
+        let step = self.step;
+        let since = at - self.t0;
+        let s = &mut self.sources[i];
+        let first = picture.is_some() && !s.timed;
+        s.timed |= picture.is_some();
+        s.phase = crate::shutter::follow_picture(s.phase, step, since, first);
+        if picture.is_some() {
+            let steps = (since - s.phase) / step;
+            s.stats.timing.note(at, steps, step);
+        }
         match picture {
-            Some(q) => self.blend.hold_queued(q),
-            None => self.blend.hold(latest),
+            Some(q) => s.blend.hold_queued(&self.quad, q),
+            None => s.blend.hold(&self.quad, &s.latest),
         }
-        self.pictures += 1;
-        self.held = Some(self.pictures);
-        self.stats.pictures += 1;
+        s.pictures += 1;
+        s.held = Some(s.pictures);
+        s.stats.pictures += 1;
+        s.rate.note(now);
     }
 }
 
-/// What the blending saw, printed every few seconds (to the log): how many
-/// pictures the game showed, how many different ones each frame got (all its
-/// looks, when the game runs at least at the blend rate), how many came
-/// too late for their frame, and the frames skipped to catch up (and how
-/// far behind it was at most).
+/// What the blending saw, printed every few seconds (to the log), a line
+/// for each source the frames showed (see [`SourceStats`]); and the frames
+/// skipped to catch up (and how far behind it was at most).
 struct BlendStats {
     since: Instant,
-    pictures: u32,
-    frames: u32,
-    full: u32,
-    fewest: u32,
-    most: u32,
-    late: u32,
     caught_up: u32,
     behind: f64,
     /// The longest the looks waited for late pictures (see `BlendPacer::wait`).
     wait: f64,
 }
 
+/// One source's part of [`BlendStats`]: how many pictures it showed, how
+/// many different ones each frame got (all its looks, when it changes at
+/// least at the blend rate), and how many came too late for their frame.
+struct SourceStats {
+    pictures: u32,
+    frames: u32,
+    full: u32,
+    fewest: u32,
+    most: u32,
+    late: u32,
+    /// When its pictures came, with `VIBECLIP_BLEND_LOG=1`.
+    timing: Timing,
+}
+
+/// When a source's pictures came against the looks (`VIBECLIP_BLEND_LOG=1`
+/// logs it): how far apart, in looks (a quarter of one each), where between
+/// two looks each fell (a picture halfway between is right for the looks
+/// either side of it), and how many came before the one before them.
+#[derive(Default)]
+struct Timing {
+    last: Option<f64>,
+    apart: [u32; 9],
+    within: [u32; 4],
+    backwards: u32,
+}
+
+impl Timing {
+    /// A picture came at `at`, `steps` looks into the looks' time.
+    fn note(&mut self, at: f64, steps: f64, step: f64) {
+        if let Some(last) = self.last {
+            if at < last {
+                self.backwards += 1;
+            }
+            let apart = ((at - last).max(0.0) / step * 4.0) as usize;
+            self.apart[apart.min(8)] += 1;
+        }
+        self.last = Some(at);
+        self.within[((steps.rem_euclid(1.0) * 4.0) as usize).min(3)] += 1;
+    }
+}
+
+impl SourceStats {
+    fn new() -> Self {
+        Self { pictures: 0, frames: 0, full: 0, fewest: u32::MAX, most: 0, late: 0, timing: Timing::default() }
+    }
+
+    /// A frame's own looks are in: `different` pictures among them.
+    fn frame(&mut self, different: u32, looks: u32) {
+        self.frames += 1;
+        self.full += (different == looks) as u32;
+        self.fewest = self.fewest.min(different);
+        self.most = self.most.max(different);
+    }
+}
+
 impl BlendStats {
     fn new() -> Self {
-        Self { since: Instant::now(), pictures: 0, frames: 0, full: 0, fewest: u32::MAX, most: 0, late: 0, caught_up: 0, behind: 0.0, wait: 0.0 }
+        Self { since: Instant::now(), caught_up: 0, behind: 0.0, wait: 0.0 }
     }
 
     fn caught_up(&mut self, frames: u32, behind: f64) {
@@ -2272,48 +3384,73 @@ impl BlendStats {
         self.behind = self.behind.max(behind);
     }
 
-    fn frame(&mut self, different: u32, looks: u32) {
-        self.frames += 1;
-        self.full += (different == looks) as u32;
-        self.fewest = self.fewest.min(different);
-        self.most = self.most.max(different);
-        if self.since.elapsed() >= Duration::from_secs(5) {
+    /// Every few seconds: a line for each source the frames showed (and,
+    /// with `VIBECLIP_BLEND_LOG=1`, when its pictures came), then it
+    /// counts afresh. `told`: the source whose pictures the capture's
+    /// health tells.
+    fn log(&mut self, sources: &mut [Source], looks: u32, told: u64) {
+        let gone = self.since.elapsed();
+        if gone < Duration::from_secs(5) {
+            return;
+        }
+        let kind = if looks == 1 { "frame timing" } else { "frame blending" };
+        for s in sources.iter_mut() {
+            let st = std::mem::replace(&mut s.stats, SourceStats::new());
+            if st.frames == 0 {
+                continue;
+            }
+            let who = if s.id == 0 { format!("{kind}: the game") } else { format!("{kind} of {}: it", s.name) };
+            static TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TIMING.get_or_init(|| std::env::var_os("VIBECLIP_BLEND_LOG").is_some()) {
+                let t = &st.timing;
+                eprintln_later!(
+                    "{who}: its pictures by how far apart they came, in quarters of a look's time (0 to 8 and more), {:?}; by where between two looks each fell, in quarters from halfway between them (the middle two are near a look), {:?}; {} came before the one before{}",
+                    t.apart,
+                    t.within,
+                    t.backwards,
+                    if s.id == told { "; its pictures are told" } else { "" }
+                );
+            }
             // On the pacer: written by another thread.
             eprintln_later!(
-                "{}: the game showed {:.0} pictures/s; {looks} looks per frame, {}-{} different pictures in each, {:.0}% of frames with {looks}; {} pictures too late (waited up to {:.0} ms), over {} frames{}",
-                if looks == 1 { "frame timing" } else { "frame blending" },
-                self.pictures as f64 / self.since.elapsed().as_secs_f64(),
-                self.fewest,
-                self.most,
-                self.full as f64 * 100.0 / self.frames as f64,
-                self.late,
+                "{who} showed {:.0} pictures/s; {looks} looks per frame, {}-{} different pictures in each, {:.0}% of frames with {looks}; {} pictures too late (waited up to {:.0} ms), over {} frames{}",
+                st.pictures as f64 / gone.as_secs_f64(),
+                st.fewest,
+                st.most,
+                st.full as f64 * 100.0 / st.frames as f64,
+                st.late,
                 self.wait * 1000.0,
-                self.frames,
+                st.frames,
                 match self.caught_up {
-                    0 => String::new(),
-                    n => format!("; fell up to {:.2} s behind, skipped {n} frames to catch up", self.behind),
+                    n if n > 0 && s.id == 0 => format!("; fell up to {:.2} s behind, skipped {n} frames to catch up", self.behind),
+                    _ => String::new(),
                 }
             );
-            *self = Self::new();
         }
+        *self = Self::new();
     }
 }
 
-/// Like [`spawn_pacer`], for frame blending (see [`FrameBlend`]).
+/// Like [`spawn_pacer`], for frame blending (see [`FrameBlend`]): the
+/// recording's own capture's pictures from `latest`, blended by `blend`,
+/// and each Display and Window source's in `feeds` blended on its own.
 #[allow(clippy::too_many_arguments)]
 fn spawn_blend_pacer(
     fps: u32,
+    out_size: (u32, u32),
     looks: u32,
     shutter: crate::shutter::Shutter,
     latest: Arc<d3d::Latest>,
     blend: FrameBlend,
     converter: d3d::Converter,
-    encoder: h264::Encoder,
+    encoder: encode::Encoder,
     preview: d3d::Previewer,
     feeds: Option<Arc<layers::Feeds>>,
+    screen: crate::SharedScreen,
     clock: Arc<Clock>,
     ctl: PacerCtl,
-) -> (Arc<AtomicBool>, JoinHandle<()>) {
+) -> Result<(Arc<AtomicBool>, JoinHandle<()>)> {
+    let quad = quad::Quad::new(&blend.gpu)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
     let handle = thread::spawn(move || {
@@ -2321,22 +3458,23 @@ fn spawn_blend_pacer(
         crate::blending(fps, looks);
         let t0 = host_now();
         clock.set(t0);
+        let bell = Arc::new(d3d::Bell::default());
+        latest.set_bell(Some(bell.clone()));
         let mut p = BlendPacer {
             t0,
             fps,
+            out_size,
             step: 1.0 / (fps.max(1) * looks.max(1)) as f64,
             looks: looks.max(1) as i64,
-            phase: 0.0,
-            timed: false,
             shutter,
-            next: 0,
             closed: -1,
-            held: None,
-            pictures: 0,
-            last_taken: None,
-            different: 0,
+            sources: vec![Source::new(0, "the recording's own capture".to_owned(), latest, blend, 0.0, 0)],
+            told: 0,
+            quad,
+            bell,
+            screen,
+            follow_due: true,
             lateness: Lateness::default(),
-            blend,
             converter,
             encoder,
             preview,
@@ -2346,41 +3484,40 @@ fn spawn_blend_pacer(
             stats: BlendStats::new(),
             diag: EncodeDiag::new(),
         };
-        if latest.has_frame() {
-            p.blend.hold(&latest);
-            p.held = Some(0);
-        }
-        let mut others = latest.others();
+        p.sources[0].hold_newest(&p.quad);
         while !stop2.load(Ordering::Relaxed) {
             // Frame blending changed, the stream started or stopped.
             if let Some((looks, shape)) = ctl.blend.lock().unwrap().take() {
                 p.change_blend(looks, shape);
             }
             p.take_stream(&ctl);
+            if std::mem::take(&mut p.follow_due) {
+                p.follow_layers();
+            }
             p.catch_up(host_now() - p.wait());
-            let (seen, _) = latest.arrivals();
+            // Rung by any source's capture once something new is there.
+            let rung = p.bell.rung();
             let wait = p.frame_end() + p.wait() - host_now();
-            if wait > 0.0 && latest.queue_len() == 0 {
-                latest.wait_for_frame(seen, Duration::from_secs_f64(wait.min(0.05)));
+            if wait > 0.0 && p.sources.iter().all(|s| s.latest.queue_len() == 0) {
+                p.bell.wait(rung, Duration::from_secs_f64(wait.min(0.05)));
             }
-            for q in latest.drain_queue() {
-                p.arrive(q.at, Some(q), &latest);
-            }
-            // Put up some other way (a still): take it from the capture.
-            let now_others = latest.others();
-            if now_others != others {
-                others = now_others;
-                p.arrive(host_now(), None, &latest);
-            }
+            p.take_pictures();
             // Looks whose time is past (and late pictures' too) see what's up.
             p.look_until(host_now() - p.wait());
         }
+        // The layers' captures queue no more pictures (they run on until
+        // the session's done with them).
+        let layers: Vec<Source> = p.sources.drain(1..).collect();
+        for s in layers {
+            p.let_go(s);
+        }
+        p.sources[0].latest.set_bell(None);
         for s in std::mem::take(&mut p.stream) {
             s.encoder.finish();
         }
         p.encoder.finish();
     });
-    (stop, handle)
+    Ok((stop, handle))
 }
 
 /// A frame went to the encoder: counted for the UI (the share skipped).
@@ -2436,23 +3573,131 @@ mod tests {
             return;
         };
         let latest = d3d::Latest::new(&gpu, 8, 8).unwrap();
-        let mut blend = FrameBlend::new(&gpu, &latest, 4, 2).unwrap();
+        let quad = quad::Quad::new(&gpu).unwrap();
+        let mut blend = FrameBlend::new(&gpu, &latest, 4).unwrap();
         fill(&gpu, &latest, 1.0);
-        blend.hold(&latest);
+        blend.hold(&quad, &latest);
         blend.add(0, 0.25);
         blend.add(1, 0.75);
         fill(&gpu, &latest, 0.0);
-        blend.hold(&latest);
+        blend.hold(&quad, &latest);
         blend.add(0, 0.75);
         blend.add(1, 0.25);
-        blend.finish(0);
+        blend.finish(&quad, 0);
         let first = read(&gpu, &blend.average);
-        blend.finish(1);
+        blend.finish(&quad, 1);
         let second = read(&gpu, &blend.average);
         // sRGB of 0.25 light is 0.537 (137), of 0.75 is 0.881 (225).
         assert!(first.abs_diff(137) <= 1, "{first}");
         assert!(second.abs_diff(225) <= 1, "{second}");
         assert!(blend.is_empty(2) && blend.is_empty(3), "both start empty again");
+    }
+
+    /// A source whose looks are ahead of another's starts the next frame
+    /// before the one before is made: each frame keeps its own looks,
+    /// blended evenly too (one average a frame, a measured clip had five
+    /// looks in some frames), and with one look a frame, each frame is the
+    /// picture its look saw.
+    #[test]
+    fn the_next_frame_starts_before_this_one_is_made() {
+        let Ok(gpu) = d3d::Gpu::new() else {
+            eprintln!("no graphics card: skipped");
+            return;
+        };
+        let latest = d3d::Latest::new(&gpu, 8, 8).unwrap();
+        let quad = quad::Quad::new(&gpu).unwrap();
+        for looks in [4, 1] {
+            let mut blend = FrameBlend::new(&gpu, &latest, looks).unwrap();
+            fill(&gpu, &latest, 1.0);
+            blend.hold(&quad, &latest);
+            for _ in 0..looks {
+                blend.add(0, 1.0);
+            }
+            // Frame 1's first looks, at a black picture, before frame 0 is made.
+            fill(&gpu, &latest, 0.0);
+            blend.hold(&quad, &latest);
+            blend.add(1, 1.0);
+            blend.finish(&quad, 0);
+            assert_eq!(read(&gpu, &blend.average), 255, "{looks} looks: frame 0 is its own white looks");
+            for _ in 1..looks {
+                blend.add(1, 1.0);
+            }
+            blend.finish(&quad, 1);
+            assert_eq!(read(&gpu, &blend.average), 0, "{looks} looks: frame 1 is its own black looks");
+            // Making frame 0 left frame 1's looks as they were.
+            assert_eq!(blend.copied, Some(blend.held.id), "{looks} looks: frame 1 saw only the black picture: copied, not blended");
+            assert!(blend.is_empty(0) && blend.is_empty(1));
+        }
+    }
+
+    /// With one look a frame, a frame made after two more pictures came up
+    /// (another source's look for it later) is still the picture its look
+    /// saw, although the texture it came in holds another by then.
+    #[test]
+    fn one_look_keeps_its_picture() {
+        let Ok(gpu) = d3d::Gpu::new() else {
+            eprintln!("no graphics card: skipped");
+            return;
+        };
+        let latest = d3d::Latest::new(&gpu, 8, 8).unwrap();
+        let quad = quad::Quad::new(&gpu).unwrap();
+        let mut blend = FrameBlend::new(&gpu, &latest, 1).unwrap();
+        fill(&gpu, &latest, 1.0);
+        blend.hold(&quad, &latest);
+        blend.add(0, 1.0);
+        // Two more pictures: the second is copied over the white one.
+        fill(&gpu, &latest, 0.0);
+        blend.hold(&quad, &latest);
+        fill(&gpu, &latest, 0.5);
+        blend.hold(&quad, &latest);
+        blend.finish(&quad, 0);
+        assert_eq!(read(&gpu, &blend.average), 255, "frame 0 is the white picture its look saw");
+    }
+
+    /// A frame whose looks all saw one picture is that picture as it is,
+    /// copied once: the next such frame of the same picture leaves the
+    /// blend as it is (a still source costs nothing). A frame of two
+    /// pictures is blended again.
+    #[test]
+    fn one_picture_is_copied_once() {
+        let Ok(gpu) = d3d::Gpu::new() else {
+            eprintln!("no graphics card: skipped");
+            return;
+        };
+        let latest = d3d::Latest::new(&gpu, 8, 8).unwrap();
+        let quad = quad::Quad::new(&gpu).unwrap();
+        let mut blend = FrameBlend::new(&gpu, &latest, 4).unwrap();
+        fill(&gpu, &latest, 0.5);
+        blend.hold(&quad, &latest);
+        for k in 0..2 {
+            for _ in 0..4 {
+                blend.add(k, 1.0);
+            }
+            blend.finish(&quad, k);
+            assert_eq!(blend.copied, Some(blend.held.id), "frame {k}: the picture as it is");
+            let grey = read(&gpu, &blend.average);
+            assert!(grey.abs_diff(128) <= 1, "frame {k}: {grey}");
+        }
+        // Drawn over behind its back: a copy again would undo that, so
+        // it's seen whether frame 2 copies.
+        fill(&gpu, &blend.average, 0.0);
+        for _ in 0..4 {
+            blend.add(2, 1.0);
+        }
+        blend.finish(&quad, 2);
+        assert_eq!(read(&gpu, &blend.average), 0, "not copied again: it's the frame before's");
+        // Half the frame white: blended, as light.
+        blend.add(3, 1.0);
+        blend.add(3, 1.0);
+        fill(&gpu, &latest, 1.0);
+        blend.hold(&quad, &latest);
+        blend.add(3, 1.0);
+        blend.add(3, 1.0);
+        blend.finish(&quad, 3);
+        assert_eq!(blend.copied, None);
+        // Half of sRGB 0.5's light (0.216) and half of 1: 0.608, sRGB 0.80 (205).
+        let mixed = read(&gpu, &blend.average);
+        assert!(mixed.abs_diff(205) <= 1, "{mixed}");
     }
 
     /// A fullscreen game that's seen is looked at again 5 s on, then twice as
@@ -2469,6 +3714,108 @@ mod tests {
         assert_eq!(waits, [5, 10, 20, 40, 60, 60]);
     }
 
+    /// A window the hook failed on is left to Windows' capture for 10 s, then
+    /// twice as long each time it fails again, up to 5 minutes (issue #46):
+    /// a game too busy to take the hook isn't given up on.
+    #[test]
+    fn hook_tried_again_later_and_later() {
+        let (mut failures, t0) = (HookFailures::default(), Instant::now());
+        let mut waits = Vec::new();
+        let mut now = t0;
+        for _ in 0..7 {
+            failures.failed(1, now, Some((7, 1)), false);
+            let (wait, again) = (failures.windows[&1].wait, failures.windows[&1].again);
+            waits.push(wait.as_secs());
+            assert!(failures.holds_off(1, now));
+            assert!(!failures.due(1, now));
+            now = again;
+            assert!(!failures.holds_off(1, now));
+            assert!(failures.due(1, now));
+            assert!(!failures.due(1, now), "taken up once, till it fails again");
+            assert!(!failures.holds_off(1, now), "not held off while it's tried");
+        }
+        assert_eq!(waits, [10, 20, 40, 80, 160, 300, 300]);
+        assert!(!failures.holds_off(2, t0), "another window: never failed");
+    }
+
+    /// Back in focus after being left (alt-tab and back), a window the hook
+    /// failed on is tried again at once; staying in focus, or not having
+    /// left, doesn't; a closed one is forgotten.
+    #[test]
+    fn hook_tried_again_back_in_focus() {
+        let (mut failures, now) = (HookFailures::default(), Instant::now());
+        failures.failed(1, now, None, false);
+        failures.focus(Some(1), now, |_| true);
+        assert!(failures.holds_off(1, now), "still in focus: hasn't left");
+        failures.focus(None, now, |_| true);
+        assert!(failures.holds_off(1, now), "left, not back yet");
+        failures.focus(Some(1), now, |_| true);
+        assert!(!failures.holds_off(1, now), "back in focus");
+        assert!(failures.due(1, now));
+        failures.focus(Some(1), now, |w| w != 1);
+        assert!(failures.windows.is_empty(), "closed");
+    }
+
+    /// A game that kept the hook out is tried once more (later, or back in
+    /// focus), then left alone till it starts again: alt-tabbing back and
+    /// waiting don't bring it back, a window it makes anew isn't tried
+    /// either, and the next run of it (a new start, even with the same
+    /// process number) is tried afresh.
+    #[test]
+    fn kept_out_twice_left_alone_till_the_game_starts_again() {
+        let (mut failures, t0) = (HookFailures::default(), Instant::now());
+        let run = Some((7, 100));
+        failures.failed(1, t0, run, true);
+        assert!(!failures.given_up(run), "once: tried again");
+        let later = failures.windows[&1].again;
+        assert!(failures.due(1, later));
+        failures.failed(1, later, run, true);
+        assert!(failures.given_up(run));
+        assert!(failures.given_up_on(1));
+        let much_later = later + Duration::from_secs(3600);
+        assert!(failures.holds_off(1, much_later), "not after any wait");
+        assert!(!failures.due(1, much_later));
+        failures.focus(None, much_later, |_| true);
+        failures.focus(Some(1), much_later, |_| true);
+        assert!(failures.holds_off(1, much_later), "nor back in focus");
+        // The window made anew: same run, still given up; its windows
+        // closing doesn't forget it.
+        failures.focus(Some(2), much_later, |w| w != 1);
+        assert!(failures.given_up(run));
+        assert!(!failures.given_up(Some((7, 200))), "the game started again");
+        assert!(!failures.given_up(None), "a run that couldn't be told");
+    }
+
+    /// A game kept the hook out once, then was too busy for it: still one
+    /// more try left, the busy one not counted.
+    #[test]
+    fn busy_tries_dont_count_as_kept_out() {
+        let (mut failures, now) = (HookFailures::default(), Instant::now());
+        let run = Some((7, 100));
+        failures.failed(1, now, run, true);
+        failures.failed(1, now, run, false);
+        failures.failed(1, now, run, false);
+        assert!(!failures.given_up(run));
+        failures.failed(1, now, run, true);
+        assert!(failures.given_up(run));
+    }
+
+    /// Whether the hook's for a game, by its plan: always for one known to
+    /// need it, for a watched one once the display can't see it, never for
+    /// one it can't be used on.
+    #[test]
+    fn plans_that_hook() {
+        use hook::Plan;
+        let blocked = Plan::Blocked { why: crate::HookBlocked::NotAllowed, needed: true };
+        assert!(Plan::Hook.hooks(false));
+        assert!(!Plan::Watch.hooks(false));
+        assert!(Plan::Watch.hooks(true));
+        assert!(!blocked.hooks(true), "needed, but it can't be");
+        assert!(!Plan::Wgc.hooks(true));
+        assert!(blocked.watches() && Plan::Watch.watches());
+        assert!(!Plan::Hook.watches() && !Plan::Wgc.watches());
+    }
+
     /// With nothing running, a screenshot of the main screen is taken by a
     /// capture of its own: the screen's size, opaque, not all black.
     /// `VIBECLIP_SHOT=<file.png>` keeps it to look at.
@@ -2476,7 +3823,7 @@ mod tests {
     #[ignore = "captures the screen: cargo test -p capture screenshot_of_the_screen -- --ignored"]
     fn screenshot_of_the_screen() {
         let screen = system::list_screens().into_iter().next().expect("a screen");
-        let video = VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method: Default::default() };
+        let video = VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false }, method: Default::default() };
         let mut rec = WinRecorder::new(Arc::new(LiveAudio::default()));
         let t = Instant::now();
         let img = rec.screenshot(&video).unwrap().finish().unwrap();
@@ -2539,9 +3886,10 @@ mod tests {
             blend_shape: crate::BlendShape::Even,
             video_bitrate_kbps: 12000,
             size: crate::VideoSize { short_side: Some(1080), shape: None, exact: None },
-            use_hardware: true,
+            codec: crate::VideoCodec::H264,
+            encoder: crate::EncoderMode::Auto,
             replay_seconds: 10,
-            video: VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method: Default::default() },
+            video: VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false }, method: Default::default() },
             away_screen: None,
             webcam: None,
             layers: crate::layers::main_only(),
@@ -2607,7 +3955,7 @@ mod tests {
     #[ignore = "captures the screen: cargo test -p capture screenshot_while_clipping -- --ignored"]
     fn screenshot_while_clipping() {
         let screen = system::list_screens().into_iter().next().expect("a screen");
-        let video = VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method: Default::default() };
+        let video = VideoSource::Screen { id: screen.id.clone(), hook: crate::GameHook { auto: false }, method: Default::default() };
         let settings = EncodeSettings {
             output_dir: std::env::temp_dir().join("hc-shot-test"),
             container_ext: "mp4".into(),
@@ -2616,7 +3964,8 @@ mod tests {
             blend_shape: crate::BlendShape::Even,
             video_bitrate_kbps: 4000,
             size: crate::VideoSize { short_side: Some(720), shape: Some(crate::Shape { w: 1, h: 1, framing: crate::Framing::Fill }), exact: None },
-            use_hardware: true,
+            codec: crate::VideoCodec::H264,
+            encoder: crate::EncoderMode::Auto,
             replay_seconds: 5,
             video: video.clone(),
             away_screen: None,
@@ -2752,9 +4101,10 @@ mod tests {
             blend_shape: crate::BlendShape::Even,
             video_bitrate_kbps: 2000,
             size: crate::VideoSize { short_side: Some(360), shape: None, exact: None },
-            use_hardware: true,
+            codec: crate::VideoCodec::H264,
+            encoder: crate::EncoderMode::Auto,
             replay_seconds: 5,
-            video: VideoSource::Screen { id: id.clone(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method },
+            video: VideoSource::Screen { id: id.clone(), hook: crate::GameHook { auto: false }, method },
             away_screen: None,
             webcam: None,
             layers: crate::layers::main_only(),
@@ -2838,9 +4188,10 @@ mod tests {
             blend_shape: crate::BlendShape::Even,
             video_bitrate_kbps: 2000,
             size: crate::VideoSize { short_side: Some(360), shape: None, exact: None },
-            use_hardware: true,
+            codec: crate::VideoCodec::H264,
+            encoder: crate::EncoderMode::Auto,
             replay_seconds: 5,
-            video: VideoSource::Screen { id: id.clone(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method },
+            video: VideoSource::Screen { id: id.clone(), hook: crate::GameHook { auto: false }, method },
             away_screen: None,
             webcam: None,
             layers: crate::layers::main_only(),
@@ -2919,9 +4270,10 @@ mod tests {
             blend_shape: crate::BlendShape::Even,
             video_bitrate_kbps: 2000,
             size: crate::VideoSize { short_side: Some(360), shape: None, exact: None },
-            use_hardware: true,
+            codec: crate::VideoCodec::H264,
+            encoder: crate::EncoderMode::Auto,
             replay_seconds: 5,
-            video: VideoSource::Screen { id: id.clone(), hook: crate::GameHook { auto: false, allowed: Vec::new() }, method },
+            video: VideoSource::Screen { id: id.clone(), hook: crate::GameHook { auto: false }, method },
             away_screen: None,
             webcam: None,
             layers: crate::layers::main_only(),
@@ -3020,9 +4372,9 @@ mod tests {
             let method = if duplication { "Desktop Duplication" } else { "Windows' capture" };
             // Kept until its picture's been looked at.
             let (dupl, wgc) = if duplication {
-                (Some(dupl::DuplCapture::start(&gpu, monitor, &latest, 30).unwrap()), None)
+                (Some(dupl::DuplCapture::start(&gpu, monitor, &latest, d3d::CaptureRate::new(30, 1)).unwrap()), None)
             } else {
-                (None, Some(d3d::Capture::start(&gpu, &d3d::monitor_item(monitor).unwrap(), &latest, d3d::Of::Display(monitor), 30).unwrap()))
+                (None, Some(d3d::Capture::start(&gpu, &d3d::monitor_item(monitor).unwrap(), &latest, d3d::Of::Display(monitor), d3d::CaptureRate::new(30, 1)).unwrap()))
             };
             let deadline = Instant::now() + Duration::from_secs(3);
             while !latest.has_frame() {
@@ -3062,7 +4414,7 @@ mod tests {
         let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
         let gpu = d3d::Gpu::new().unwrap();
         let latest = d3d::Latest::new(&gpu, w, h).unwrap();
-        let capture = d3d::Capture::start(&gpu, &d3d::monitor_item(monitor).unwrap(), &latest, d3d::Of::Display(monitor), 30).unwrap();
+        let capture = d3d::Capture::start(&gpu, &d3d::monitor_item(monitor).unwrap(), &latest, d3d::Of::Display(monitor), d3d::CaptureRate::new(30, 1)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         while !latest.has_frame() {
             assert!(Instant::now() < deadline, "no picture");
@@ -3086,5 +4438,522 @@ mod tests {
         drop(capture);
         eprintln!("pictures in a second at 30 fps: {still} with the cursor still, {moving} with it moving");
         assert!(moving >= 15, "the cursor moving brought {moving} pictures");
+    }
+
+    /// Issue #74: a game that makes its picture anew (a map change or a video
+    /// restart: a new GL context or window, a new Direct3D device or swap
+    /// chain) stays recorded through the game capture hook, its picture
+    /// moving on, not frozen on the last one before. `hook_target` (built by
+    /// `cargo build -p capture --example hook_target`) draws in a small window
+    /// that never takes focus (`ASIDE`: a corner of another display than the
+    /// main one, if there's one), making its picture anew every 6 s as
+    /// `REMAKE` says (`window-leak`, `none` never: see its doc),
+    /// with OpenGL (`GL=1`, the default) or Direct3D 11 (`GL=0`), and the app
+    /// list follows it, hooked (`CAPTURE=wgc`: with Windows' capture
+    /// instead, as a game with anti-cheat is). `OTHER=1`: something else
+    /// keeps the hook going too, as OBS's Game Capture or another Vibe Clip
+    /// capturing the game does. `REMAKES=n` (3). Nothing of the screen is
+    /// kept.
+    #[test]
+    #[ignore = "shows a window that draws like a game and hooks it: REMAKE=window-leak GL=1 cargo test -p capture follows_a_game_that_remakes_its_picture -- --ignored --nocapture"]
+    fn follows_a_game_that_remakes_its_picture() {
+        use std::io::BufRead;
+        let env = |k: &str| std::env::var(k).ok();
+        let what = env("REMAKE").unwrap_or_else(|| "window-leak".into());
+        let gl = env("GL").is_none_or(|v| v == "1");
+        let wgc = env("CAPTURE").is_some_and(|v| v == "wgc");
+        let remakes: u32 = env("REMAKES").and_then(|n| n.parse().ok()).unwrap_or(3);
+        const EVERY: f64 = 6.0;
+        let built = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("examples").join("hook_target.exe");
+        assert!(built.is_file(), "no {}: cargo build -p capture --example hook_target", built.display());
+        assert!(hook::available(), "the hook's files aren't next to the test (target\\game-hook)");
+        // A copy beside an empty `EasyAntiCheat` folder: a Vibe Clip that's
+        // installed and running leaves it alone (anti-cheat), so it can't
+        // hook it too.
+        let dir = std::env::temp_dir().join("vibe-clip-remakes");
+        std::fs::create_dir_all(dir.join("EasyAntiCheat")).unwrap();
+        let exe = dir.join("hook_target.exe");
+        std::fs::copy(&built, &exe).unwrap();
+        if !wgc {
+            // SAFETY: set before any thread that reads it starts.
+            unsafe { std::env::set_var("VIBECLIP_FORCE_HOOK", "hook_target.exe") };
+        }
+
+        let secs = EVERY * (remakes + 1) as f64;
+        let mut game = std::process::Command::new(&exe);
+        for k in ["REMAKE", "FPS", "FULLSCREEN", "HIDE_CURSOR", "STATIC", "PROTECT", "NOVSYNC", "TIMES"] {
+            game.env_remove(k);
+        }
+        // `none`: never made anew, to compare.
+        if what != "none" {
+            game.env("REMAKE", &what);
+        }
+        let mut game = game
+            .env("GL", if gl { "1" } else { "0" })
+            .env("REMAKE_EVERY", EVERY.to_string())
+            .env("SECS", secs.to_string())
+            .env("SIZE", "320x180")
+            .env("ASIDE", "1")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let t0 = Instant::now();
+        let out = game.stdout.take().unwrap();
+        let said = thread::spawn(move || {
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                eprintln!("{:5.1} s  hook_target: {line}", t0.elapsed().as_secs_f64());
+            }
+        });
+        // Another capturer's hold on the hook (its keepalive).
+        let _other = env("OTHER").is_some_and(|v| v == "1").then(|| {
+            use windows::Win32::System::Threading::CreateMutexW;
+            let name: Vec<u16> = format!("CaptureHook_KeepAlive{}", game.id()).encode_utf16().chain([0]).collect();
+            let h = unsafe { CreateMutexW(None, false, windows::core::PCWSTR(name.as_ptr())) }.unwrap();
+            struct Held(windows::Win32::Foundation::HANDLE);
+            impl Drop for Held {
+                fn drop(&mut self) {
+                    let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+                }
+            }
+            Held(h)
+        });
+
+        let gpu = d3d::Gpu::for_capture().unwrap();
+        let latest = d3d::Latest::new(&gpu, 1920, 1080).unwrap();
+        let config = AppsConfig { ids: vec!["hook_target.exe".into()], away_when_unfocused: false, hook: crate::GameHook { auto: !wgc } };
+        let video = Video::follow_apps(gpu.clone(), latest.clone(), Arc::new(std::sync::Mutex::new(config)), d3d::CaptureRate::new(60, 1), None);
+        // Where the white bar is across the picture's bottom half (blue), if
+        // it shows: it moves 200 px a second while the game's picture comes.
+        // Counting new pictures doesn't tell: the cursor moving brings some.
+        let staging = gpu.texture(latest.width, 1, DXGI_FORMAT_B8G8R8A8_UNORM, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32).unwrap();
+        let bar = || -> Option<usize> {
+            let (w, h) = latest.content();
+            let region = D3D11_BOX { left: 0, top: h * 3 / 4, front: 0, right: w, bottom: h * 3 / 4 + 1, back: 1 };
+            let _lock = gpu.exclusive();
+            unsafe {
+                gpu.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &latest.texture, 0, Some(&region));
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                gpu.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).ok()?;
+                let row = std::slice::from_raw_parts(mapped.pData as *const [u8; 4], w as usize);
+                let x = row.iter().position(|p| p[..3].iter().all(|&c| c > 200));
+                gpu.context.Unmap(&staging, 0);
+                x
+            }
+        };
+        // Each half second: new pictures a second, and how many of its five
+        // looks found the bar moved.
+        let mut seen = Vec::new();
+        let (mut pictures, mut was) = (0, None);
+        while t0.elapsed().as_secs_f64() < secs {
+            let mut moved = 0;
+            for _ in 0..5 {
+                thread::sleep(Duration::from_millis(100));
+                let at = bar();
+                moved += (at.is_some() && at != was) as u32;
+                was = at;
+            }
+            let now = latest.arrivals().0 - latest.others();
+            seen.push((t0.elapsed().as_secs_f64(), (now - pictures) * 2, moved));
+            pictures = now;
+        }
+        video.stop();
+        let _ = game.kill();
+        let _ = game.wait();
+        let _ = said.join();
+        let _ = std::fs::remove_file(&exe);
+        for (t, n, moved) in &seen {
+            eprintln!("{t:5.1} s  {n:4} pictures/s, the bar moved {moved} times in 5");
+        }
+        // Before it's made anew the first time, the picture moves (the hook
+        // can take 4 s to load, more on a busy PC).
+        assert!(seen.iter().any(|(t, _, moved)| *t < EVERY && *moved > 0), "never recorded");
+        // Each time made anew: from 3.5 s after it to the next, it moves on
+        // (frozen, it never moves; on a busy PC it can miss a few looks).
+        for i in 1..=remakes {
+            let (from, to) = (i as f64 * EVERY + 3.5, (i + 1) as f64 * EVERY - 0.2);
+            let looks: Vec<u32> = seen.iter().filter(|(t, ..)| *t > from && *t < to).map(|(.., moved)| *moved).collect();
+            let moved: u32 = looks.iter().sum();
+            let of = 5 * looks.len() as u32;
+            let when = i as f64 * EVERY;
+            assert!(moved * 3 >= of, "after its {what} was made anew at {when:.0} s: frozen (the bar moved {moved} times in {of} looks)");
+        }
+    }
+
+    /// GPU benchmark for 1 second of 60 fps recording at 1440p -> 1080p
+    /// with 8x (480 fps) frame blending: measures signature polling, copy overhead,
+    /// and Even/Soft blending GPU+CPU time.
+    #[test]
+    #[ignore = "GPU benchmark: cargo test --release -p capture bench_blend_pipeline -- --ignored --nocapture"]
+    fn bench_blend_pipeline() {
+        let gpu = d3d::Gpu::new().unwrap();
+        let (cap_w, cap_h) = (2560u32, 1440u32);
+        let (out_w, out_h) = (1920u32, 1080u32);
+        let latest = d3d::Latest::new(&gpu, cap_w, cap_h).unwrap();
+        let quad = quad::Quad::new(&gpu).unwrap();
+        let bind = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
+        // 8 distinct BGRA_TYPELESS source textures (2560x1440) cycling like a 480 fps game.
+        let mut srcs = Vec::new();
+        for i in 0..8u32 {
+            let t = gpu
+                .texture(cap_w, cap_h, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_TYPELESS, bind, D3D11_USAGE_DEFAULT, 0)
+                .unwrap();
+            let rtv = quad::target_view(&gpu, &t).unwrap();
+            let srv = quad::shader_view(&gpu, &t).unwrap();
+            let srgb = quad::shader_view_srgb(&gpu, &t).unwrap();
+            let v = (i as f32 + 1.0) / 9.0;
+            unsafe { gpu.context.ClearRenderTargetView(&rtv, &[v, v * 0.5, 1.0 - v, 1.0]) };
+            srcs.push((t, srv, srgb));
+        }
+        gpu.wait_idle().unwrap();
+
+        // 1. Hook signature polling (1 second at 480 fps blend).
+        let polls = hook::reads_per_second(d3d::CaptureRate::new(60, 8)) as usize;
+        let mut changes = changes::Changes::new(&gpu, cap_w, cap_h, 1.0 / 960.0).unwrap();
+        let latest_rtv = quad::target_view(&gpu, &latest.texture).unwrap();
+        let t_sig = Instant::now();
+        for p in 0..polls {
+            if let Some((slot, pic, _)) = changes.slot(&gpu) {
+                let (ref src_t, ref src_srv, _) = srcs[(p / 3) % srcs.len()];
+                changes.read(&gpu, &quad, slot, src_srv, (cap_w, cap_h), (100, 100), &mut || {
+                    unsafe { gpu.context.CopyResource(&pic.texture, src_t) };
+                    Some((cap_w, cap_h))
+                });
+            }
+            changes.resolve(&gpu, &latest, &latest_rtv, &mut |_, _| {});
+        }
+        let sig_submit = t_sig.elapsed();
+        gpu.wait_idle().unwrap();
+        let sig_total = t_sig.elapsed();
+        eprintln!(
+            "BENCH signature+predicated-copy ({polls} polls/s): submit {:.2} ms, GPU+CPU total {:.2} ms ({:.1}% of 1s)",
+            sig_submit.as_secs_f64() * 1000.0,
+            sig_total.as_secs_f64() * 1000.0,
+            sig_total.as_secs_f64() * 100.0
+        );
+
+        // 2. FrameBlend Even (60 frames x 8 unique pictures = 480 blends, 1440p -> 1080p).
+        let mut blend = FrameBlend::new_sized(&gpu, &latest, 8, (out_w, out_h)).unwrap();
+        for k in -2..=0i64 {
+            for j in 0..8usize {
+                let (ref t, _, ref srgb) = srcs[(j) % srcs.len()];
+                blend.hold_queued(&quad, d3d::Queued { texture: t.clone(), srgb_view: srgb.clone(), size: (cap_w, cap_h), at: 0.0 });
+                blend.add(k, 1.0);
+            }
+            blend.finish(&quad, k);
+        }
+        gpu.wait_idle().unwrap();
+
+        let t_even = Instant::now();
+        for k in 1..=60i64 {
+            for j in 0..8usize {
+                let (ref t, _, ref srgb) = srcs[(k as usize + j) % srcs.len()];
+                blend.hold_queued(&quad, d3d::Queued { texture: t.clone(), srgb_view: srgb.clone(), size: (cap_w, cap_h), at: 0.0 });
+                blend.add(k, 1.0);
+            }
+            blend.finish(&quad, k);
+        }
+        let even_submit = t_even.elapsed();
+        gpu.wait_idle().unwrap();
+        let even_total = t_even.elapsed();
+        eprintln!(
+            "BENCH FrameBlend Even (60x8 = 480 pics/s, 1440p->1080p): submit {:.2} ms, GPU+CPU total {:.2} ms ({:.1}% of 1s)",
+            even_submit.as_secs_f64() * 1000.0,
+            even_total.as_secs_f64() * 1000.0,
+            even_total.as_secs_f64() * 100.0
+        );
+
+        // 3. FrameBlend Soft (60 frames x 8 unique pictures, 2 open slots per picture, 1440p -> 1080p).
+        let shutter = crate::shutter::Shutter::new(8, crate::BlendShape::Soft);
+        let mut blend_soft = FrameBlend::new_sized(&gpu, &latest, 8, (out_w, out_h)).unwrap();
+        let t_soft = Instant::now();
+        let mut m = shutter.first_look(0);
+        for k in 0..60i64 {
+            let last = shutter.last_look(k);
+            while m <= last {
+                let (ref t, _, ref srgb) = srcs[(m as usize) % srcs.len()];
+                blend_soft.hold_queued(&quad, d3d::Queued { texture: t.clone(), srgb_view: srgb.clone(), size: (cap_w, cap_h), at: 0.0 });
+                let (first, w) = shutter.split(m);
+                if first >= 0 && w[0] > 0.0 {
+                    blend_soft.add(first, w[0]);
+                }
+                if first + 1 >= 0 && w[1] > 0.0 {
+                    blend_soft.add(first + 1, w[1]);
+                }
+                m += 1;
+            }
+            blend_soft.finish(&quad, k);
+        }
+        let soft_submit = t_soft.elapsed();
+        gpu.wait_idle().unwrap();
+        let soft_total = t_soft.elapsed();
+        eprintln!(
+            "BENCH FrameBlend Soft (60x8 = 480 pics/s, 2 targets in one draw, 1440p->1080p): submit {:.2} ms, GPU+CPU total {:.2} ms ({:.1}% of 1s)",
+            soft_submit.as_secs_f64() * 1000.0,
+            soft_total.as_secs_f64() * 1000.0,
+            soft_total.as_secs_f64() * 100.0
+        );
+    }
+
+    /// Verify RGB accuracy across 8-sample linear-light blending with downscaling.
+    #[test]
+    fn rgb_blend_precision() {
+        let Ok(gpu) = d3d::Gpu::new() else {
+            return;
+        };
+        let latest = d3d::Latest::new(&gpu, 16, 16).unwrap();
+        let quad = quad::Quad::new(&gpu).unwrap();
+        let target = quad::target_view(&gpu, &latest.texture).unwrap();
+        let mut blend = FrameBlend::new_sized(&gpu, &latest, 8, (8, 8)).unwrap();
+        let to_lin = |c: f64| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+        let from_lin = |c: f64| if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+        let samples = [0.0f32, 0.15, 0.3, 0.45, 0.6, 0.75, 0.9, 1.0];
+        let mut sum = [0.0f64; 3];
+        for (idx, &v) in samples.iter().enumerate() {
+            let rgb = [v, 1.0 - v, (idx as f32 * 0.13) % 1.0];
+            unsafe { gpu.context.ClearRenderTargetView(&target, &[rgb[0], rgb[1], rgb[2], 1.0]) };
+            blend.hold(&quad, &latest);
+            blend.add(0, 1.0);
+            for ch in 0..3 {
+                sum[ch] += to_lin(rgb[ch] as f64);
+            }
+        }
+        blend.finish(&quad, 0);
+        assert_eq!(blend.average.content(), (8, 8));
+        let px = pixel(&gpu, &blend.average, 0, 0);
+        let got = [px[2], px[1], px[0]]; // BGRA -> RGB
+        for ch in 0..3 {
+            let exp = (from_lin(sum[ch] / samples.len() as f64) * 255.0).round() as u8;
+            assert!(got[ch].abs_diff(exp) <= 1, "channel {ch}: got {}, expected {exp} (bgra={px:?})", got[ch]);
+        }
+    }
+
+    /// Without blending, capture rates stay at 4x the frame rate; with
+    /// blending, the hook copies a whole number of times per look (two, or
+    /// one past 600 looks a second) and looks at its copy once more per look
+    /// than that; Windows' capture stays at 4x the looks.
+    #[test]
+    fn capture_rate_keeps_unblended_at_4x() {
+        let off = d3d::CaptureRate::new(60, 1);
+        assert_eq!(off.wgc_updates_per_second(), 240.0);
+        assert_eq!(off.hook_copies_per_second(), 240.0);
+        assert_eq!(off.hook_reads_per_second(), 240.0);
+        assert_eq!(off.dupl_asks_per_second(), 240.0);
+
+        let off_360 = d3d::CaptureRate::new(360, 1);
+        assert_eq!(off_360.hook_copies_per_second(), 1440.0);
+        assert_eq!(off_360.hook_reads_per_second(), 1440.0);
+        assert_eq!(off_360.dupl_asks_per_second(), 1440.0);
+
+        let off_600 = d3d::CaptureRate::new(600, 1);
+        assert_eq!(off_600.hook_copies_per_second(), 2400.0);
+        assert_eq!(off_600.hook_reads_per_second(), 2400.0);
+        assert_eq!(off_600.dupl_asks_per_second(), 2400.0);
+
+        let blend4 = d3d::CaptureRate::new(60, 4);
+        assert_eq!(blend4.wgc_updates_per_second(), 960.0);
+        assert_eq!(blend4.hook_copies_per_second(), 480.0);
+        assert_eq!(blend4.hook_reads_per_second(), 720.0);
+        assert_eq!(blend4.dupl_asks_per_second(), 600.0);
+
+        // (looks, copies, reads): copies always a whole multiple of the looks.
+        for (rate, copies, reads) in [
+            (d3d::CaptureRate::new(30, 8), 480.0, 720.0),
+            (d3d::CaptureRate::new(60, 8), 960.0, 1440.0),
+            (d3d::CaptureRate::new(120, 4), 960.0, 1440.0),
+            (d3d::CaptureRate::new(60, 16), 960.0, 1920.0),
+            (d3d::CaptureRate::new(120, 16), 1920.0, 2400.0),
+        ] {
+            assert_eq!(rate.hook_copies_per_second(), copies, "{rate:?}");
+            assert_eq!(rate.hook_reads_per_second(), reads, "{rate:?}");
+            assert_eq!(rate.hook_copies_per_second() % rate.looks_per_second() as f64, 0.0, "{rate:?}");
+        }
+
+        // Above 1200 looks/s, desktop duplication still asks at least once per look.
+        let blend_high = d3d::CaptureRate::new(240, 8);
+        assert_eq!(blend_high.dupl_asks_per_second(), 1920.0);
+    }
+
+    /// Output-size blending only applies when the screen placement is uncropped,
+    /// upright, unzoomed, and either `Fit` or `Fill`/`Stretch` matching the
+    /// picture's actual shape.
+    #[test]
+    fn blend_size_follows_placement_changes() {
+        let src = (2560, 1440);
+        let out = (1920, 1080);
+        let fit = crate::ScreenPlacement::whole(crate::Framing::Fit);
+        assert_eq!(desired_blend_size(&fit, src, src, out), out);
+        // Never shrinks below half an axis so bilinear stays a proper 2x2 average.
+        assert_eq!(desired_blend_size(&fit, (3840, 2160), (3840, 2160), (1280, 720)), (1920, 1080));
+        // Fit on a different aspect ratio still shrinks cleanly without upscaling.
+        assert_eq!(desired_blend_size(&fit, src, src, (1080, 1920)), (1280, 1440));
+        // Same aspect ratio Fill and Stretch can still blend at output size.
+        let fill = crate::ScreenPlacement::whole(crate::Framing::Fill);
+        assert_eq!(desired_blend_size(&fill, src, src, out), out);
+        let stretch = crate::ScreenPlacement::whole(crate::Framing::Stretch);
+        assert_eq!(desired_blend_size(&stretch, src, src, out), out);
+        // Different aspect ratio Fill or Stretch must stay full size.
+        assert_eq!(desired_blend_size(&fill, src, src, (1080, 1080)), src);
+        assert_eq!(desired_blend_size(&stretch, src, src, (1080, 1920)), src);
+        // Window content with a different aspect ratio inside a 16:9 texture box stays full size.
+        assert_eq!(desired_blend_size(&fill, (1280, 1024), src, out), src);
+        assert_eq!(desired_blend_size(&stretch, (1280, 1024), src, out), src);
+        // Crop, sideways turn, or zoomed box must stay full size.
+        let cropped = crate::ScreenPlacement { crop: Some(crate::Crop { w: 1920, h: 1080, at: None }), ..fit };
+        assert_eq!(desired_blend_size(&cropped, src, src, out), src);
+        let turned = crate::ScreenPlacement { turns: 1, ..fit };
+        assert_eq!(desired_blend_size(&turned, src, src, out), src);
+        let zoomed = crate::ScreenPlacement { rect: [0.0, 0.0, 1.5, 1.5], ..fit };
+        assert_eq!(desired_blend_size(&zoomed, src, src, out), src);
+    }
+
+    /// Direct-to-pool frames still keep `show_still`/`restore` and `snapshot`
+    /// fresh when the UI preview isn't running.
+    #[test]
+    fn sync_texture_keeps_still_and_snapshot_fresh() {
+        let Ok(gpu) = d3d::Gpu::new() else {
+            return;
+        };
+        let latest = d3d::Latest::new(&gpu, 16, 16).unwrap();
+        latest.set_wants_queue(true);
+        let slot = latest.take_pool_slot().unwrap();
+        unsafe { gpu.context.ClearRenderTargetView(&slot.target, &[0.0, 1.0, 0.0, 1.0]) };
+        latest.push_queued(slot, (16, 16), 1.0);
+        // `snapshot` sees the direct-to-pool green frame immediately, before any still.
+        let queued_shot = latest.snapshot().unwrap().finish().unwrap();
+        assert_eq!(&queued_shot.bgra[..4], &[0, 255, 0, 255], "snapshot sees the direct-to-pool green frame");
+        // Push a fresh queued slot again so `texture_stale` is true before `show_still`.
+        let slot2 = latest.take_pool_slot().unwrap();
+        unsafe { gpu.context.ClearRenderTargetView(&slot2.target, &[0.0, 1.0, 0.0, 1.0]) };
+        latest.push_queued(slot2, (16, 16), 2.0);
+        // `show_still` saves the green frame via `sync_texture`, covers it with red, then `restore` brings green back.
+        let red = crate::StillImage { width: 16, height: 16, bgra: [0, 0, 255, 255].repeat(256) };
+        latest.show_still(&red).unwrap();
+        assert_eq!(pixel(&gpu, &latest, 0, 0), [0, 0, 255, 255]);
+        let shot = latest.snapshot().unwrap().finish().unwrap();
+        assert_eq!(&shot.bgra[..4], &[0, 0, 255, 255], "snapshot sees the newer still, not an older queued slot");
+        assert!(latest.restore());
+        assert_eq!(pixel(&gpu, &latest, 0, 0), [0, 255, 0, 255], "restore brings back the direct-to-pool green frame");
+    }
+
+    /// The sparse signature (every 2nd column, every 4th row) catches a 2 px
+    /// vertical line immediately without waiting for `FORCE_AFTER`.
+    #[test]
+    fn signature_catches_2px_vertical_line() {
+        let Ok(gpu) = d3d::Gpu::new() else {
+            return;
+        };
+        let (w, h) = (320u32, 180u32);
+        let latest = d3d::Latest::new(&gpu, w, h).unwrap();
+        let latest_rtv = quad::target_view(&gpu, &latest.texture).unwrap();
+        let quad = quad::Quad::new(&gpu).unwrap();
+        let bind = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
+        let tex = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, bind, D3D11_USAGE_DEFAULT, 0).unwrap();
+        let rtv = quad::target_view(&gpu, &tex).unwrap();
+        let srv = quad::shader_view(&gpu, &tex).unwrap();
+        let mut changes = changes::Changes::new(&gpu, w, h, 1.0 / 240.0).unwrap();
+
+        // Frame 1: solid black.
+        unsafe { gpu.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]) };
+        let (s0, p0, _) = changes.slot(&gpu).unwrap();
+        changes.read(&gpu, &quad, s0, &srv, (w, h), (0, 0), &mut || {
+            unsafe { gpu.context.CopyResource(&p0.texture, &tex) };
+            Some((w, h))
+        });
+        gpu.wait_idle().unwrap();
+        changes.resolve(&gpu, &latest, &latest_rtv, &mut |_, _| {});
+        let after_first = latest.arrivals().0;
+
+        // Frame 2: draw a thin 2 px wide vertical white line.
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 100..102 {
+                let off = ((y * w + x) * 4) as usize;
+                px[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        unsafe { gpu.context.UpdateSubresource(&tex, 0, None, px.as_ptr().cast(), w * 4, 0) };
+        let (s1, p1, _) = changes.slot(&gpu).unwrap();
+        changes.read(&gpu, &quad, s1, &srv, (w, h), (0, 0), &mut || {
+            unsafe { gpu.context.CopyResource(&p1.texture, &tex) };
+            Some((w, h))
+        });
+        unsafe { gpu.context.Flush() };
+        gpu.wait_idle().unwrap();
+        changes.resolve(&gpu, &latest, &latest_rtv, &mut |_, _| {});
+        assert!(latest.arrivals().0 > after_first, "signature missed a 2 px vertical line");
+    }
+
+    /// The signature's slanted samples catch a line a pixel thin in any
+    /// column or row at once (every remainder of 8 each way), not only
+    /// after `FORCE_AFTER`.
+    #[test]
+    fn signature_catches_thin_lines_anywhere() {
+        let Ok(gpu) = d3d::Gpu::new() else {
+            return;
+        };
+        let (w, h) = (320u32, 180u32);
+        let quad = quad::Quad::new(&gpu).unwrap();
+        let bind = (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32;
+        let tex = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, bind, D3D11_USAGE_DEFAULT, 0).unwrap();
+        let rtv = quad::target_view(&gpu, &tex).unwrap();
+        let srv = quad::shader_view(&gpu, &tex).unwrap();
+        let columns = (0..8u32).map(|n| (format!("1 px column at x={}", 101 + n), (0..h).map(|y| (101 + n, y)).collect::<Vec<_>>()));
+        let rows = (0..8u32).map(|n| (format!("1 px row at y={}", 61 + n), (0..w).map(|x| (x, 61 + n)).collect::<Vec<_>>()));
+        for (what, pixels) in columns.chain(rows) {
+            let latest = d3d::Latest::new(&gpu, w, h).unwrap();
+            let latest_rtv = quad::target_view(&gpu, &latest.texture).unwrap();
+            let mut changes = changes::Changes::new(&gpu, w, h, 1.0 / 240.0).unwrap();
+            // Black, then the line on it.
+            unsafe { gpu.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]) };
+            let (s0, p0, _) = changes.slot(&gpu).unwrap();
+            changes.read(&gpu, &quad, s0, &srv, (w, h), (0, 0), &mut || {
+                unsafe { gpu.context.CopyResource(&p0.texture, &tex) };
+                Some((w, h))
+            });
+            gpu.wait_idle().unwrap();
+            changes.resolve(&gpu, &latest, &latest_rtv, &mut |_, _| {});
+            let after_first = latest.arrivals().0;
+            let mut px = [0u8, 0, 0, 255].repeat((w * h) as usize);
+            for (x, y) in pixels {
+                let off = ((y * w + x) * 4) as usize;
+                px[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+            unsafe { gpu.context.UpdateSubresource(&tex, 0, None, px.as_ptr().cast(), w * 4, 0) };
+            let (s1, p1, _) = changes.slot(&gpu).unwrap();
+            changes.read(&gpu, &quad, s1, &srv, (w, h), (0, 0), &mut || {
+                unsafe { gpu.context.CopyResource(&p1.texture, &tex) };
+                Some((w, h))
+            });
+            gpu.wait_idle().unwrap();
+            changes.resolve(&gpu, &latest, &latest_rtv, &mut |_, _| {});
+            assert!(latest.arrivals().0 > after_first, "the signature missed a {what}");
+        }
+    }
+
+    /// Blending at a smaller size than the capture's, a frame every look of
+    /// which saw one picture comes out at that size too, as the blended
+    /// frames beside it do (a stream averaging frames of both kinds, or the
+    /// converter scaling them, would otherwise get two sizes).
+    #[test]
+    fn one_picture_frame_matches_blend_size() {
+        let Ok(gpu) = d3d::Gpu::new() else {
+            return;
+        };
+        let latest = d3d::Latest::new(&gpu, 16, 16).unwrap();
+        let quad = quad::Quad::new(&gpu).unwrap();
+        let target = quad::target_view(&gpu, &latest.texture).unwrap();
+        let mut blend = FrameBlend::new_sized(&gpu, &latest, 4, (8, 8)).unwrap();
+        unsafe { gpu.context.ClearRenderTargetView(&target, &[0.2, 0.6, 0.9, 1.0]) };
+        blend.hold(&quad, &latest);
+        for _ in 0..4 {
+            blend.add(0, 1.0);
+        }
+        blend.finish(&quad, 0);
+        assert_eq!(blend.average.content(), (8, 8));
+        let px = pixel(&gpu, &blend.average, 3, 3);
+        let want = [230u8, 153, 51];
+        for c in 0..3 {
+            assert!(px[c].abs_diff(want[c]) <= 1, "channel {c}: got {px:?}, want {want:?}");
+        }
     }
 }

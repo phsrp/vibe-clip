@@ -35,6 +35,13 @@ pub fn sample_peaks(samples: &[f32], per: usize) -> Vec<[f32; 3]> {
 }
 
 /// RGBA pixels (`width` x `height`, alpha ignored) as a JPEG.
+/// Whether `source` is a link (a clip played from the cloud) rather than a
+/// file: ffmpeg reads it as it reads a file, but what reads files itself
+/// can't, and what reads a whole clip shouldn't.
+pub fn is_url(source: &Path) -> bool {
+    source.to_str().is_some_and(|s| s.starts_with("http://") || s.starts_with("https://"))
+}
+
 pub fn encode_jpeg(rgba: &[u8], width: u16, height: u16, quality: u8) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(64 * 1024);
     jpeg_encoder::Encoder::new(&mut out, quality).encode(rgba, width, height, jpeg_encoder::ColorType::Rgba).ok()?;
@@ -52,7 +59,12 @@ pub fn ffmpeg() -> Command {
 /// An `ffmpeg` for background work (scrub frames, thumbnails): at lower CPU
 /// priority, so playback and the game always come first.
 pub fn ffmpeg_background() -> Command {
-    let mut cmd = tool("ffmpeg");
+    in_background(tool("ffmpeg"))
+}
+
+/// `cmd` at lower CPU priority.
+#[allow(unused_mut)]
+fn in_background(mut cmd: Command) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -63,9 +75,15 @@ pub fn ffmpeg_background() -> Command {
     #[cfg(unix)]
     {
         // `nice` in front of it: the same, without unsafe pre-exec hooks.
-        let program = cmd.get_program().to_owned();
+        // What it runs with (see `tool`) goes along.
         let mut niced = Command::new("nice");
-        niced.args(["-n", "10"]).arg(program);
+        niced.args(["-n", "10"]).arg(cmd.get_program());
+        for (key, value) in cmd.get_envs() {
+            match value {
+                Some(value) => niced.env(key, value),
+                None => niced.env_remove(key),
+            };
+        }
         cmd = niced;
     }
     cmd
@@ -84,15 +102,55 @@ pub fn tool(name: &str) -> Command {
         .ok()
         .and_then(|exe| Some(exe.parent()?.join(name).with_extension(std::env::consts::EXE_EXTENSION)))
         .filter(|p| p.is_file());
+    command(bundled.as_deref().unwrap_or(Path::new(name)), bundled.is_some())
+}
+
+/// A command for `program`, shipped with the app (`bundled`) or not.
+fn command(program: &Path, bundled: bool) -> Command {
     #[allow(unused_mut)]
-    let mut cmd = Command::new(bundled.as_deref().unwrap_or(Path::new(name)));
+    let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(target_os = "macos")]
+    if bundled {
+        trust_system_certificates(&mut cmd);
+    }
+    let _ = bundled;
     cmd
+}
+
+/// Where macOS keeps the certificates it trusts as one file (what its own
+/// `curl` and `openssl` read).
+#[cfg(target_os = "macos")]
+const MAC_CERTIFICATES: &str = "/etc/ssl/cert.pem";
+
+/// The ffmpeg shipped with the Mac app is a static build: its OpenSSL looks
+/// for the certificates it trusts where it was built
+/// (`/Volumes/ffmpeg_arm64/…`), which no Mac has, so it trusted no https
+/// address. A clip played from the cloud failed ("couldn't read this video")
+/// until its copy had come down. It's pointed at the system's; a choice of
+/// the user's own (`SSL_CERT_FILE` set) stays. Windows' build checks with
+/// Windows' own certificates (GnuTLS), and Linux's looks in /etc/ssl, where
+/// distributions keep them.
+#[cfg(target_os = "macos")]
+fn trust_system_certificates(cmd: &mut Command) {
+    if std::env::var_os("SSL_CERT_FILE").is_none() && Path::new(MAC_CERTIFICATES).is_file() {
+        cmd.env("SSL_CERT_FILE", MAC_CERTIFICATES);
+    }
+}
+
+/// Video codec of a probed clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Av1,
+    Other,
 }
 
 /// Probed facts about a clip.
@@ -102,6 +160,7 @@ pub struct ClipInfo {
     pub fps: f64,
     pub width: u32,
     pub height: u32,
+    pub codec: VideoCodec,
     /// The video's bitrate, when the file says.
     pub video_kbps: Option<u32>,
     pub audio: Vec<AudioStream>,
@@ -175,7 +234,7 @@ fn probe_mp4(source: &Path) -> Result<ClipInfo> {
     let movie = mp4::read(source)?;
     let video = movie.tracks.iter().find(|t| t.kind == mp4::Kind::Video).context("no video stream")?;
     let tag = movie.comment.as_deref().map(parse_clip_tag).unwrap_or_default();
-    let audio = movie
+    let mut audio: Vec<AudioStream> = movie
         .tracks
         .iter()
         .filter(|t| t.kind == mp4::Kind::Audio)
@@ -186,11 +245,13 @@ fn probe_mp4(source: &Path) -> Result<ClipInfo> {
             in_mix: tag.mix.as_ref().is_none_or(|m| m.contains(&index)),
         })
         .collect();
+    discord_tracks(&mut audio);
     Ok(ClipInfo {
         duration: movie.seconds,
         fps: if video.samples > 0 && video.seconds > 0.0 { video.samples as f64 / video.seconds } else { 60.0 },
         width: video.width,
         height: video.height,
+        codec: video.codec,
         video_kbps: (video.seconds > 0.0).then(|| (video.bytes as f64 * 8.0 / video.seconds / 1000.0) as u32).filter(|&k| k > 0),
         audio,
         id: tag.id,
@@ -204,7 +265,7 @@ fn probe_mp4(source: &Path) -> Result<ClipInfo> {
 fn probe_ffprobe(source: &Path) -> Result<ClipInfo> {
     let out = ffprobe()
         .args(["-v", "error", "-show_entries"])
-        .arg("format=duration:format_tags=comment:stream=index,codec_type,width,height,avg_frame_rate,r_frame_rate,bit_rate,color_space:stream_tags=title,handler_name,name")
+        .arg("format=duration:format_tags=comment:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,bit_rate,color_space:stream_tags=title,handler_name,name")
         .args(["-of", "json"])
         .arg(source)
         .stdin(Stdio::null())
@@ -234,6 +295,7 @@ fn probe_ffprobe(source: &Path) -> Result<ClipInfo> {
     #[derive(Deserialize)]
     struct Stream {
         codec_type: String,
+        codec_name: Option<String>,
         width: Option<u32>,
         height: Option<u32>,
         avg_frame_rate: Option<String>,
@@ -263,7 +325,7 @@ fn probe_ffprobe(source: &Path) -> Result<ClipInfo> {
         .filter_map(|r| parse_rate(r))
         .next()
         .unwrap_or(60.0);
-    let audio = p
+    let mut audio: Vec<AudioStream> = p
         .streams
         .iter()
         .filter(|s| s.codec_type == "audio")
@@ -280,11 +342,17 @@ fn probe_ffprobe(source: &Path) -> Result<ClipInfo> {
             in_mix: mix_members.as_ref().is_none_or(|m| m.contains(&index)),
         })
         .collect();
+    discord_tracks(&mut audio);
     Ok(ClipInfo {
         duration,
         fps,
         width: video.width.unwrap_or(0),
         height: video.height.unwrap_or(0),
+        codec: match video.codec_name.as_deref() {
+            Some("h264") => VideoCodec::H264,
+            Some("av1") => VideoCodec::Av1,
+            _ => VideoCodec::Other,
+        },
         video_kbps: video.bit_rate.as_deref().and_then(|b| b.parse::<u64>().ok()).map(|b| (b / 1000) as u32).filter(|&k| k > 0),
         audio,
         id: tag.id,
@@ -295,6 +363,41 @@ fn probe_ffprobe(source: &Path) -> Result<ClipInfo> {
             Some(_) => false,
         },
     })
+}
+
+/// Discord's clips name each sound track `<user id>:<what>`: `0:all`
+/// (everyone, mixed), `<id>:voice` (one person in the call), and
+/// `<id>:application` (the game, or a stream's sound). Read as our own
+/// clips are laid out, so the player plays the mix and the editor offers
+/// the parts (rebuilding the mix from them, not adding them to it): the
+/// mix first as "Mix", then "Game" and "Voice 1", "Voice 2"… The file is
+/// left as it is. Only when every track is named Discord's way.
+fn discord_tracks(audio: &mut [AudioStream]) {
+    let discord = |t: &str| -> Option<String> {
+        let (id, what) = t.split_once(':')?;
+        (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && !what.is_empty()).then(|| what.to_owned())
+    };
+    let kinds: Vec<Option<String>> = audio.iter().map(|a| a.title.as_deref().and_then(discord)).collect();
+    if kinds.is_empty() || kinds.iter().any(Option::is_none) {
+        return;
+    }
+    let mut voices = 0;
+    for (i, (a, what)) in audio.iter_mut().zip(kinds).enumerate() {
+        let what = what.unwrap_or_default();
+        a.title = Some(match what.as_str() {
+            "all" if i == 0 => "Mix".to_owned(),
+            "all" => "Everyone".to_owned(),
+            "application" => "Game".to_owned(),
+            "voice" => {
+                voices += 1;
+                format!("Voice {voices}")
+            }
+            other => {
+                let mut c = other.chars();
+                c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+            }
+        });
+    }
 }
 
 /// What our file comment says about a clip.
@@ -524,11 +627,22 @@ pub fn join_fades(parts: &[(f64, f64)]) -> Vec<f64> {
     parts.windows(2).map(|w| JOIN_FADE.min((w[0].1 - w[0].0) / 2.0).min((w[1].1 - w[1].0) / 2.0)).collect()
 }
 
+/// Video codec requested for an export (`None` = keep the clip's codec).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputCodec {
+    H264,
+    Av1,
+}
+
 /// How a saved clip is made, when not just like the recording: smaller
 /// (resolution, frame rate, bitrate or a size to fit under) and with fewer
 /// audio tracks. The default changes nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Output {
+    /// Video codec to write (`None` preserves AV1 for AV1 clips, else H.264).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<OutputCodec>,
     /// Height in pixels (the width follows the shape); only below the source's.
     #[serde(default)]
     pub height: Option<u32>,
@@ -539,7 +653,8 @@ pub struct Output {
     #[serde(default)]
     pub video_kbps: Option<u32>,
     /// Aim for a file no bigger than this many megabytes (MiB): picks the
-    /// video bitrate from the length, over `video_kbps`.
+    /// video bitrate from the length, over `video_kbps`, and the resolution
+    /// when none is chosen; never the frame rate.
     #[serde(default)]
     pub max_mb: Option<u32>,
     /// Only the mix (track 1), not each source on its own track too.
@@ -632,32 +747,95 @@ pub fn blend_rates(out: u32, src_fps: f64) -> Vec<u32> {
     (2..).map(|k| out * k).take_while(|&r| out > 0 && r as f64 <= src_fps + 0.5).collect()
 }
 
-/// The fastest frame rate a size to fit under picks by itself: what most
-/// screens show. Faster spends the size on frames few people see, taking it
-/// from the picture's detail; the clip's own faster rate can still be
-/// chosen, and is kept then.
-pub const AUTO_MAX_FPS: u32 = 60;
+/// How much more bitrate a picture takes at `fps` than at 60 fps to look as
+/// good. The encoder sends mostly what changed since the frame before, and
+/// the faster the frames come the less each changes, so a frame costs less
+/// at a faster rate: about fps^0.4, so 60 to 240 fps takes 1.7 times the
+/// bitrate, not 4. Measured on a 480 fps osu! clip made 60, 120, 240 and
+/// 480 fps: the bitrate under which a smaller picture looked better (VMAF,
+/// x264) went up that much with the rate.
+pub fn rate_cost(fps: f64) -> f64 {
+    (fps.max(1.0) / 60.0).powf(0.4)
+}
+
+/// Below this, a smaller picture looks better than this one at the same
+/// bitrate, in bits a pixel a frame at 60 fps ([`rate_cost`] for other
+/// rates): the encoder starves a picture that big (blocks, smeared motion),
+/// while a smaller one, which the player scales back up, is softer but
+/// clean. Where that happens depends on the picture: measured with x264 (a
+/// fit's encoder on Windows and Linux) and VMAF, a Counter-Strike 2 clip at
+/// 1080p60 looked better at 900p below about 0.075, an osu! one only below
+/// about 0.025 (0.015 at 720p). Between them, either loses at most about 2
+/// VMAF points to the better picture.
+const LEAST_BPP_H264: f64 = 0.05;
+/// AV1's: H.264's scaled as Balanced is (0.075 for 0.12), not measured.
+const LEAST_BPP_AV1: f64 = 0.032;
+
+/// Whether `kbps` carries a `w`×`h` picture at `fps` in `codec`
+/// ([`LEAST_BPP_H264`], [`LEAST_BPP_AV1`]).
+pub fn carries(kbps: f64, (w, h): (u32, u32), fps: f64, codec: VideoCodec) -> bool {
+    let bpp = if codec == VideoCodec::Av1 { LEAST_BPP_AV1 } else { LEAST_BPP_H264 };
+    kbps * 1000.0 >= bpp * w as f64 * h as f64 * 60.0 * rate_cost(fps)
+}
+
+/// The picture heights a size to fit under steps down through, biggest
+/// first, when the bitrate doesn't carry the picture as it is.
+const FIT_HEIGHTS: [u32; 7] = [2160, 1440, 1080, 720, 540, 480, 360];
+
+/// Equivalent bitrate in `to` for a source encoded with `from` at `kbps`
+/// (matching Balanced's 0.075 vs 0.12 bits/pixel/frame ratio).
+pub fn equivalent_kbps(kbps: u32, from: VideoCodec, to: VideoCodec) -> u32 {
+    let scale = match (from, to) {
+        (VideoCodec::H264, VideoCodec::Av1) => 0.075 / 0.12,
+        (VideoCodec::Av1, VideoCodec::H264) => 0.12 / 0.075,
+        _ => 1.0,
+    };
+    ((kbps as f64 * scale).round() as u32).max(1)
+}
 
 impl Output {
+    /// The concrete video codec an export produces for `info`.
+    pub fn resolved_codec(&self, info: &ClipInfo) -> VideoCodec {
+        match self.codec {
+            Some(OutputCodec::H264) => VideoCodec::H264,
+            Some(OutputCodec::Av1) => VideoCodec::Av1,
+            None => if info.codec == VideoCodec::Av1 { VideoCodec::Av1 } else { VideoCodec::H264 },
+        }
+    }
+
+    /// This output as it can be made here, into a MOV file (`mov`) or an
+    /// MP4: AV1 where an encoder makes it ([`can_export_av1`]) and the file
+    /// holds it (ffmpeg writes no AV1 into MOV), else H.264, as every export
+    /// was before AV1, a bitrate chosen carried over to keep the same detail.
+    pub fn made_here(&self, info: &ClipInfo, mov: bool) -> Self {
+        if self.resolved_codec(info) != VideoCodec::Av1 || (!mov && av1_encoder().is_some()) {
+            return *self;
+        }
+        Self { codec: Some(OutputCodec::H264), video_kbps: self.video_kbps.map(|k| equivalent_kbps(k, VideoCodec::Av1, VideoCodec::H264)), ..*self }
+    }
+
     /// The settings that actually change something for `info` (a height or
     /// rate at or above the source's is the source's, a crop of the whole
     /// picture none).
     pub fn effective(&self, info: &ClipInfo) -> Self {
         let (_, ph) = self.picture(info);
+        let out_codec = self.resolved_codec(info);
+        let src_kbps = info.video_kbps.map(|src| equivalent_kbps(src, info.codec, out_codec));
         // At or above the source's: the source's, which a size to fit
         // under then doesn't lower either.
-        let keep = (self.height.is_some_and(|h| h >= ph), self.fps.is_some_and(|f| f as f64 >= info.fps - 0.5));
+        let keep_height = self.height.is_some_and(|h| h >= ph);
         let mut e = Self {
+            codec: self.codec,
             height: self.height.filter(|&h| h < ph),
             fps: self.fps.filter(|&f| (f as f64) < info.fps - 0.5),
-            video_kbps: self.video_kbps.filter(|&k| info.video_kbps.is_none_or(|src| k < src)),
+            video_kbps: self.video_kbps.filter(|&k| src_kbps.is_none_or(|src| k < src)),
             max_mb: self.max_mb,
             mix_only: self.mix_only,
             blend_fps: None,
             blend_shape: BlendShape::Even,
             crop: self.crop.and_then(|c| c.within(info.width, info.height)),
         };
-        e.fit_picture(info, keep);
+        e.fit_picture(info, keep_height);
         let out = e.fps.map_or(info.fps, f64::from).round() as u32;
         e.blend_fps = self.blend_fps.filter(|b| e.fps.is_some() && blend_rates(out, info.fps).contains(b));
         if e.blend_fps.is_some() {
@@ -666,43 +844,38 @@ impl Output {
         e
     }
 
-    /// With a size to fit under and the resolution or rate left to it
-    /// (neither chosen nor kept as the source's, `keep`): the biggest
-    /// picture the bitrate can carry (about 0.05 bits per pixel), at up to
-    /// [`AUTO_MAX_FPS`], as an encoder can't make a big picture small
-    /// enough: a minute of 3600×2338 asked for 10 MB came out at 14.
-    fn fit_picture(&mut self, info: &ClipInfo, (keep_height, keep_rate): (bool, bool)) {
+    /// With a size to fit under and the resolution left to it (neither
+    /// chosen nor kept as the source's, `keep_height`): the biggest picture
+    /// the bitrate [`carries`] at the rate it comes out at. A starved
+    /// picture looks worse than a smaller one, and an encoder can't make a
+    /// big picture small enough anyway: a minute of 3600×2338 asked for
+    /// 10 MB came out at 14. The frame rate is never lowered to fit: it's
+    /// the clip's own unless a lower one is chosen, and the picture gives
+    /// way instead (a clip recorded at 240 fps to show 240 frames a second
+    /// still does).
+    fn fit_picture(&mut self, info: &ClipInfo, keep_height: bool) {
         let Some(mb) = self.max_mb else { return };
-        if (self.height.is_some() || keep_height) && (self.fps.is_some() || keep_rate) {
+        if self.height.is_some() || keep_height {
             return;
         }
         let audio = if self.mix_only { RENDER_AUDIO_KBPS } else { RENDER_AUDIO_KBPS * (info.source_tracks().len() as u32 + 1) };
         let audio = if info.audio.is_empty() { 0 } else { audio };
-        let kbps = fit_kbps(mb, info.duration, audio) as f64 * 1000.0;
+        let kbps = f64::from(fit_kbps(mb, info.duration, audio));
         let (pw, ph) = self.picture(info);
-        let aspect = pw as f64 / ph.max(1) as f64;
-        let src_fps = info.fps.round() as u32;
-        // Best first: full rate (up to 60) down to 30, then smaller.
-        let heights = [2160, 1440, 1080, 720, 540, 480, 360];
-        let rates: Vec<u32> = [src_fps.min(AUTO_MAX_FPS), 30].into_iter().filter(|&f| f <= src_fps).collect();
-        // What's chosen or kept stays; the rest is picked.
-        let height = |h: u32| if keep_height { ph } else { self.height.unwrap_or(h) };
-        let rate = |f: u32| if keep_rate { src_fps } else { self.fps.unwrap_or(f) };
-        let fits = heights.into_iter().filter(|&h| h <= ph).find_map(|h| rates.iter().map(|&f| (height(h), rate(f))).find(|&(h, f)| kbps / (h as f64 * h as f64 * aspect * f as f64) >= 0.05));
-        // Nothing carries it: the smallest.
-        let (h, f) = fits.unwrap_or((height(360), rate(30)));
-        if !keep_height {
-            self.height = self.height.or(Some(h).filter(|&h| h < ph));
-        }
-        if !keep_rate {
-            self.fps = self.fps.or(Some(f).filter(|&f| (f as f64) < info.fps - 0.5));
-        }
+        let fps = self.fps.map_or(info.fps, f64::from);
+        let size = |h: u32| ((pw as f64 * h as f64 / ph.max(1) as f64).round() as u32, h);
+        let out_codec = self.resolved_codec(info);
+        // The picture as it is, else the biggest height below it that's
+        // carried; nothing is: the smallest.
+        let h = std::iter::once(ph).chain(FIT_HEIGHTS.into_iter().filter(|&h| h < ph)).find(|&h| carries(kbps, size(h), fps, out_codec)).unwrap_or(FIT_HEIGHTS[FIT_HEIGHTS.len() - 1]);
+        self.height = Some(h).filter(|&h| h < ph);
     }
 
     /// Whether the video must be re-encoded whole (else it can be copied).
     pub fn changes_video(&self, info: &ClipInfo) -> bool {
         let e = self.effective(info);
-        e.height.is_some() || e.fps.is_some() || e.video_kbps.is_some() || e.max_mb.is_some() || e.crop.is_some()
+        let codec_changed = self.codec.is_some() && self.resolved_codec(info) != info.codec;
+        codec_changed || e.height.is_some() || e.fps.is_some() || e.video_kbps.is_some() || e.max_mb.is_some() || e.crop.is_some()
     }
 
     /// The picture before it's scaled: the crop's, else the recording's.
@@ -743,12 +916,13 @@ impl Output {
     /// target's, else the one chosen, else the source's (`None` if unknown).
     pub fn video_kbps_for(&self, info: &ClipInfo, edit: &Edit) -> Option<u32> {
         let e = self.effective(info);
+        let out_codec = self.resolved_codec(info);
         // What the picture needs: the bitrate chosen, else (smaller or fewer
         // frames) the source's, scaled down with the pixels a second (to the
         // ¾ power: smaller pictures need a bit more per pixel to look as
-        // good).
+        // good) and adjusted when changing codec.
         let needs = e.video_kbps.or_else(|| {
-            let src = info.video_kbps?;
+            let src = equivalent_kbps(info.video_kbps?, info.codec, out_codec);
             let (w, h) = self.size(info);
             let ratio = (w as f64 * h as f64 * self.frame_rate(info)) / (info.width as f64 * info.height as f64 * info.fps).max(1.0);
             Some(((src as f64 * ratio.min(1.0).powf(0.75)) as u32).max(500))
@@ -1028,6 +1202,59 @@ pub fn decode_audio(source: &Path, stream: usize) -> Result<Vec<f32>> {
     Ok(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
 }
 
+/// A stream's sound summarised in `points` stretches of equal length (the
+/// clip is `duration` seconds long): each one's lowest and highest sample
+/// and mean square, both channels together, as [`sample_peaks`] gives them.
+/// Read from ffmpeg as it decodes, so a long recording is never held whole.
+pub fn audio_summary(source: &Path, stream: usize, duration: f64, points: usize) -> Result<Vec<[f32; 3]>> {
+    let frames = (duration.max(0.0) * PREVIEW_RATE as f64).ceil().max(1.0) as usize;
+    // Samples (two a frame) in each stretch.
+    let per = frames.div_ceil(points.max(1)).max(1) * 2;
+    let mut child = ffmpeg()
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(source)
+        .args(["-map", &format!("0:a:{stream}"), "-ac", "2", "-ar", &PREVIEW_RATE.to_string()])
+        .args(["-f", "f32le", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("failed to run ffmpeg")?;
+    let mut out = child.stdout.take().context("no ffmpeg output")?;
+    let mut summary = Vec::with_capacity(points + 1);
+    let (mut lo, mut hi, mut sq, mut n) = (f32::MAX, f32::MIN, 0.0f64, 0usize);
+    let mut buf = vec![0u8; 1 << 16];
+    let mut carry: Vec<u8> = Vec::new();
+    loop {
+        let got = out.read(&mut buf)?;
+        if got == 0 {
+            break;
+        }
+        carry.extend_from_slice(&buf[..got]);
+        let whole = carry.len() / 4 * 4;
+        for b in carry[..whole].chunks_exact(4) {
+            let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            lo = lo.min(v);
+            hi = hi.max(v);
+            sq += f64::from(v * v);
+            n += 1;
+            if n == per {
+                summary.push([lo, hi, (sq / n as f64) as f32]);
+                (lo, hi, sq, n) = (f32::MAX, f32::MIN, 0.0, 0);
+            }
+        }
+        carry.drain(..whole);
+    }
+    if n > 0 {
+        summary.push([lo, hi, (sq / n as f64) as f32]);
+    }
+    let status = child.wait()?;
+    if !status.success() && summary.is_empty() {
+        bail!("ffmpeg couldn't read the sound");
+    }
+    Ok(summary)
+}
+
 /// An RGBA frame.
 pub struct Frame {
     pub width: u32,
@@ -1287,6 +1514,16 @@ pub fn render_with_progress(
     progress: impl Fn(f32),
 ) -> Result<()> {
     let ext = dest.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or("mp4".into());
+    // AV1 asked for, or kept from an AV1 clip, where it can't be made: H.264.
+    let output = edit.output.made_here(info, ext.eq_ignore_ascii_case("mov"));
+    let instead;
+    let edit = if output == edit.output {
+        edit
+    } else {
+        eprintln!("export: {}, so H.264", if ext.eq_ignore_ascii_case("mov") { "a MOV file can't hold AV1" } else { "no AV1 encoder works here" });
+        instead = Edit { output, ..edit.clone() };
+        &instead
+    };
     // One scratch dir per render: several can run at once (an edit and a "save as
     // new" of the same clip), and they must never share intermediate files.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1344,15 +1581,16 @@ fn plan(source: &Path, info: &ClipInfo, edit: &Edit) -> Vec<Piece> {
     if edit.output.changes_video(info) || edit.changes_speed() {
         return kept.into_iter().map(|(a, b)| Piece::Encode(a, b)).collect();
     }
+    let allow_smart_copy = info.codec == VideoCodec::H264 && edit.output.resolved_codec(info) == VideoCodec::H264;
     let fd = info.frame_duration();
-    let keys = keyframes(source, &kept).unwrap_or_default();
+    let keys = if allow_smart_copy { keyframes(source, &kept).unwrap_or_default() } else { Vec::new() };
     let h264 = std::sync::OnceLock::new();
     let mut pieces = Vec::new();
     for (a, b) in kept {
         // Keyframes inside the part, with a frame of margin from its ends.
         let inside: Vec<f64> = keys.iter().copied().filter(|&k| k >= a - fd / 2.0 && k <= b - fd).collect();
         match (inside.first(), inside.last()) {
-            (Some(&k1), Some(&k2)) if k2 - k1 >= 1.0 && *h264.get_or_init(|| is_h264(source)) => {
+            (Some(&k1), Some(&k2)) if allow_smart_copy && k2 - k1 >= 1.0 && *h264.get_or_init(|| is_h264(source)) => {
                 if k1 - a > 1e-3 {
                     pieces.push(Piece::Encode(a, k1));
                 }
@@ -1514,10 +1752,11 @@ fn render_video(source: &Path, info: &ClipInfo, edit: &Edit, pieces: &[Piece], w
     // clip only made quieter has its frames after the last keyframe encoded
     // again. A new size, rate or bitrate, a file to watch, is the encoder's
     // to make as it does best.
+    let out_codec = edit.output.resolved_codec(info);
     let in_order: &[&str] = if edit.output.changes_video(info) { &[] } else { &["-bf", "0"] };
-    let encoder = video_encoder();
+    let encoder = video_encoder(out_codec).context("no AV1 encoder works here")?;
     // VA-API encodes from GPU memory: the frames go up last.
-    if encoder == "h264_vaapi" {
+    if encoder.ends_with("_vaapi") {
         filters.push("format=nv12,hwupload".to_owned());
     }
     // Each part from its own reading of the source, joined before the
@@ -1540,12 +1779,31 @@ fn render_video(source: &Path, info: &ClipInfo, edit: &Edit, pieces: &[Piece], w
             let graph = std::iter::once(format!("{inputs}concat=n={}:v=1:a=0", parts.len())).chain(filters.iter().cloned()).collect::<Vec<_>>().join(",");
             cmd.args(["-filter_complex", &graph]);
         }
-        cmd.args(["-an", "-c:v", encoder, "-b:v", &format!("{kbps}k")])
-            .args(&cap)
-            // Same profile as our recordings so the segments can be joined.
-            .args(["-profile:v", "high"])
-            .args(in_order)
-            .args(if encoder == "h264_vaapi" { &[][..] } else { &["-pix_fmt", "yuv420p"][..] })
+        cmd.args(["-an", "-c:v", encoder, "-b:v", &format!("{kbps}k")]);
+        // Not SVT-AV1's: a peak with the mean is CBR with a peak to its ffmpeg
+        // wrapper, which SVT-AV1 refuses ("Max Bitrate only supported with
+        // CRF mode"). Its VBR keeps under the mean by itself (a 10 s 1080p60
+        // clip asked for 2 Mb/s came out at 1.5).
+        if encoder != "libsvtav1" {
+            cmd.args(&cap);
+        }
+        match out_codec {
+            VideoCodec::Av1 => {
+                if encoder == "libsvtav1" {
+                    cmd.args(["-preset", "6"]);
+                    if !edit.output.changes_video(info) {
+                        cmd.args(["-svtav1-params", "pred-struct=1:rc=2"]);
+                    }
+                } else {
+                    cmd.args(in_order);
+                }
+            }
+            _ => {
+                // Same profile as our recordings so the segments can be joined.
+                cmd.args(["-profile:v", "high"]).args(in_order);
+            }
+        }
+        cmd.args(if encoder.ends_with("_vaapi") { &[][..] } else { &["-pix_fmt", "yuv420p"][..] })
             .args(["-video_track_timescale", &timescale])
             .arg(dest);
         run_progress(&mut cmd, parts.iter().map(|(a, b)| b - a).sum(), progress)
@@ -1605,6 +1863,7 @@ fn render_video(source: &Path, info: &ClipInfo, edit: &Edit, pieces: &[Piece], w
                     };
                     (b, shape)
                 }),
+                codec: if out_codec == VideoCodec::Av1 { capture::VideoCodec::Av1 } else { capture::VideoCodec::H264 },
                 kbps: kbps as u32,
                 fit: output.max_mb.is_some(),
             };
@@ -1842,9 +2101,13 @@ fn is_h264(source: &Path) -> bool {
 /// else Media Foundation on Windows, or on Linux the GPU's (NVENC, VA-API)
 /// or OpenH264 — whichever really works (an ffmpeg lists NVENC without an
 /// NVIDIA card).
-fn video_encoder() -> &'static str {
-    static CHOSEN: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    CHOSEN.get_or_init(|| {
+/// AV1's: [`av1_encoder`], none where there's no AV1 encoder.
+fn video_encoder(codec: VideoCodec) -> Option<&'static str> {
+    if codec == VideoCodec::Av1 {
+        return av1_encoder();
+    }
+    static H264: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    Some(H264.get_or_init(|| {
         if cfg!(target_os = "macos") {
             return "h264_videotoolbox";
         }
@@ -1862,7 +2125,33 @@ fn video_encoder() -> &'static str {
             }
         }
         "libx264"
+    }))
+}
+
+static AV1_ENCODER: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+
+/// The AV1 encoder for exports that really works here, best first: the
+/// graphics card's (NVENC, AMF, Quick Sync, VA-API), else SVT-AV1 on the
+/// CPU. None where this ffmpeg has neither: the one shipped on Windows
+/// (Gyan's essentials build) has no SVT-AV1. Found once; takes a moment.
+fn av1_encoder() -> Option<&'static str> {
+    *AV1_ENCODER.get_or_init(|| {
+        let listed = ffmpeg_list("-encoders");
+        let has = |name: &str| listed.split_whitespace().any(|w| w == name);
+        ["av1_nvenc", "av1_amf", "av1_qsv", "av1_vaapi", "libsvtav1"].into_iter().find(|e| has(e) && encodes(e))
     })
+}
+
+/// Whether an export can be AV1 here: `None` until [`check_av1`] has found
+/// out, so a window showing it never waits for ffmpeg.
+pub fn can_export_av1() -> Option<bool> {
+    AV1_ENCODER.get().map(Option::is_some)
+}
+
+/// Find out whether exports can be AV1 here ([`can_export_av1`]): a few
+/// trial encodes the first time, so off the UI thread.
+pub fn check_av1() -> bool {
+    av1_encoder().is_some()
 }
 
 /// `-encoders` / `-decoders` output of the ffmpeg in use.
@@ -1877,7 +2166,7 @@ fn ffmpeg_list(what: &str) -> String {
 
 /// Where VA-API encodes: the first GPU render node.
 fn vaapi_device(encoder: &str) -> Vec<String> {
-    if encoder != "h264_vaapi" {
+    if !encoder.ends_with("_vaapi") {
         return Vec::new();
     }
     let mut nodes: Vec<String> = std::fs::read_dir("/dev/dri")
@@ -1891,7 +2180,7 @@ fn vaapi_device(encoder: &str) -> Vec<String> {
 /// Whether `encoder` can really encode a few frames here.
 fn encodes(encoder: &str) -> bool {
     let mut filters = "format=yuv420p".to_owned();
-    if encoder == "h264_vaapi" {
+    if encoder.ends_with("_vaapi") {
         filters = "format=nv12,hwupload".to_owned();
     }
     ffmpeg()
@@ -1924,7 +2213,7 @@ pub fn problem() -> Option<String> {
     let usable = decodes
         && ffmpeg()
             .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64:r=30", "-frames:v", "2"])
-            .args(["-c:v", video_encoder(), "-f", "h264", "-"])
+            .args(["-c:v", video_encoder(VideoCodec::H264).unwrap_or("libx264"), "-f", "h264", "-"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -2008,6 +2297,80 @@ pub fn from_db(db: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    /// The ffmpeg shipped with the Mac app reads https addresses (a clip
+    /// played from the cloud) trusting the system's certificates, in the
+    /// background too; one from elsewhere is left to its own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_shipped_ffmpeg_trusts_the_macs_certificates() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+        fn certificates(cmd: &std::process::Command) -> Option<&OsStr> {
+            cmd.get_envs().find(|(key, _)| *key == "SSL_CERT_FILE").and_then(|(_, value)| value)
+        }
+        let system = Some(OsStr::new(super::MAC_CERTIFICATES));
+        // A choice of one's own stays (nothing's set then).
+        if std::env::var_os("SSL_CERT_FILE").is_none() {
+            assert!(Path::new(super::MAC_CERTIFICATES).is_file());
+            assert_eq!(certificates(&super::command(Path::new("ffprobe"), true)), system);
+            let background = super::in_background(super::command(Path::new("ffmpeg"), true));
+            assert_eq!(background.get_program(), "nice");
+            assert_eq!(certificates(&background), system);
+        }
+        assert_eq!(certificates(&super::command(Path::new("ffprobe"), false)), None);
+    }
+
+    #[test]
+    fn a_sound_is_summarised_as_it_decodes() {
+        // A second of a tone at half the full scale (both sides: a clip's
+        // sound is stereo), then a second of silence.
+        let dir = std::env::temp_dir().join(format!("vibe-clip-summary-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tone.m4a");
+        let made = super::ffmpeg()
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "aevalsrc=if(lt(t\\,1)\\,0.5*sin(2*PI*440*t)\\,0)|if(lt(t\\,1)\\,0.5*sin(2*PI*440*t)\\,0):d=2:s=48000", "-c:a", "aac"])
+            .arg(&file)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let points = super::audio_summary(&file, 0, 2.0, 4).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // Four stretches (a fifth, partial, if the decoder adds a little).
+        assert!((4..=5).contains(&points.len()), "{}", points.len());
+        for &[lo, hi, ms] in &points[..2] {
+            // Where it stops, the encoder overshoots a little.
+            assert!(hi > 0.4 && hi < 0.7 && lo < -0.4 && lo > -0.7, "{lo} {hi}");
+            assert!((ms.sqrt() - 0.5 / 2f32.sqrt()).abs() < 0.05, "{points:?}");
+        }
+        for &[lo, hi, _] in &points[2..4] {
+            assert!(lo.abs() < 0.05 && hi.abs() < 0.05, "{lo} {hi}");
+        }
+    }
+
+    #[test]
+    fn discord_tracks_read_as_ours() {
+        let track = |index, title: &str| AudioStream { index, title: Some(title.to_owned()), in_mix: true };
+        let mut audio = vec![track(0, "0:all"), track(1, "307946781373759488:voice"), track(2, "656608871573618690:voice"), track(3, "307946781373759488:application")];
+        discord_tracks(&mut audio);
+        let names: Vec<String> = audio.iter().map(AudioStream::label).collect();
+        assert_eq!(names, ["Mix", "Voice 1", "Voice 2", "Game"]);
+        let info = ClipInfo { duration: 1.0, fps: 30.0, width: 2, height: 2, codec: VideoCodec::H264, video_kbps: None, audio, id: None, bt601: false };
+        let parts: Vec<String> = info.source_tracks().iter().map(|a| a.label()).collect();
+        assert_eq!(parts, ["Voice 1", "Voice 2", "Game"], "the editor offers the parts, not the mix");
+        // A newer clip: the game alone.
+        let mut one = vec![track(0, "0:application")];
+        discord_tracks(&mut one);
+        assert_eq!(one[0].label(), "Game");
+        // Anything else is left alone.
+        let mut ours = vec![track(0, "Mix"), track(1, "Desktop")];
+        discord_tracks(&mut ours);
+        assert_eq!(ours.iter().map(AudioStream::label).collect::<Vec<_>>(), ["Mix", "Desktop"]);
+        let mut mixed = vec![track(0, "0:all"), track(1, "Microphone")];
+        discord_tracks(&mut mixed);
+        assert_eq!(mixed[0].label(), "0:all", "only when every track is Discord's");
+    }
+
     use super::*;
 
     /// Reading an MP4's or MOV's index here gives what ffprobe gives, for
@@ -2121,7 +2484,7 @@ mod tests {
     }
 
     fn info() -> ClipInfo {
-        ClipInfo { duration: 60.0, fps: 60.0, width: 3600, height: 2338, video_kbps: Some(20_000), audio: Vec::new(), id: None, bt601: false }
+        ClipInfo { duration: 60.0, fps: 60.0, width: 3600, height: 2338, codec: VideoCodec::H264, video_kbps: Some(20_000), audio: Vec::new(), id: None, bt601: false }
     }
 
     #[test]
@@ -2145,26 +2508,98 @@ mod tests {
         assert!((1_150..1_300).contains(&k), "{k}");
         let bytes = fit.estimate_bytes(&info, &edit(fit)).unwrap();
         assert!(bytes < 10 * 1024 * 1024, "{bytes}");
-        // ...in a picture that bitrate can carry.
-        assert_eq!((fit.size(&info).1, fit.frame_rate(&info)), (720, 30.0));
+        // ...at the clip's own rate, in the biggest picture that bitrate
+        // carries.
+        assert_eq!((fit.size(&info).1, fit.frame_rate(&info)), (480, 60.0));
     }
 
-    /// A size to fit under picks at most 60 fps by itself; the clip's own
-    /// faster rate, or its own picture size, chosen, is kept, and the rest
-    /// gives way.
+    /// A clip as Vibe Clip records it, `secs` long: 1080p at `fps`, 40
+    /// Mbit/s, with its sound.
+    fn recording(secs: f64, fps: f64) -> ClipInfo {
+        let sound = AudioStream { index: 0, title: None, in_mix: true };
+        ClipInfo { duration: secs, fps, width: 1920, height: 1080, codec: VideoCodec::H264, video_kbps: Some(40_000), audio: vec![sound], id: None, bt601: false }
+    }
+
+    /// What `output` makes of `info`: its height, frame rate, video bitrate
+    /// and about how big it comes out.
+    fn made(info: &ClipInfo, output: Output) -> (u32, f64, u32, u64) {
+        let edit = Edit { output, ..Edit::new(info) };
+        (output.size(info).1, output.frame_rate(info), output.video_kbps_for(info, &edit).unwrap(), output.estimate_bytes(info, &edit).unwrap())
+    }
+
+    /// A size to fit under never lowers the frame rate, however long the
+    /// clip: the bitrate gives way, and the picture only once that bitrate
+    /// would starve it ([`carries`]).
     #[test]
-    fn a_size_picks_up_to_60_fps_unless_more_is_kept() {
-        let info = ClipInfo { duration: 30.0, fps: 144.0, width: 2560, height: 1440, video_kbps: Some(60_000), audio: Vec::new(), id: None, bt601: false };
+    fn a_size_never_lowers_the_frame_rate() {
+        // As a link goes up: under 100 MB, with the mix.
+        let up = Output { max_mb: Some(100), mix_only: true, ..Default::default() };
+        // Half a minute of 240 fps (150 MB as recorded): all its frames and
+        // its whole picture, at the bitrate that fits.
+        let (h, fps, kbps, bytes) = made(&recording(30.0, 240.0), up);
+        assert_eq!((h, fps), (1080, 240.0));
+        assert!(kbps < 40_000 && bytes <= 100 << 20, "{kbps} kbps, {bytes} bytes");
+        // Three minutes: still 240 fps, at a fifth of that bitrate, which
+        // would starve 1080p, so a smaller picture.
+        let (h, fps, kbps, bytes) = made(&recording(180.0, 240.0), up);
+        assert_eq!(fps, 240.0, "never fewer frames");
+        assert!(kbps < 5_000 && bytes <= 100 << 20, "{kbps} kbps, {bytes} bytes");
+        assert_eq!(h, 540);
+        // 60 fps the same: three minutes at 1080p60 (what was 1080p30) is
+        // now 720p60.
+        let (h, fps, ..) = made(&recording(180.0, 60.0), up);
+        assert_eq!((h, fps), (720, 60.0));
+        // A faster rate than 60 is kept too: 1440p144 for half a minute
+        // fits whole (it was 60 fps).
+        let info = ClipInfo { duration: 30.0, fps: 144.0, width: 2560, height: 1440, codec: VideoCodec::H264, video_kbps: Some(60_000), audio: Vec::new(), id: None, bt601: false };
         let fit = Output { max_mb: Some(100), ..Default::default() };
-        assert_eq!(fit.frame_rate(&info), 60.0, "Auto: 60 at most");
-        let kept = Output { fps: Some(144), ..fit };
-        assert_eq!(kept.frame_rate(&info), 144.0, "the clip's own, kept");
-        assert!(kept.size(&info).1 <= fit.size(&info).1, "the picture gives way instead");
+        assert_eq!((fit.size(&info).1, fit.frame_rate(&info)), (1440, 144.0));
+        // Its own size, chosen, is kept, and so is the rate.
         let tall = Output { height: Some(1440), ..fit };
-        assert_eq!(tall.size(&info).1, 1440, "its own size, kept");
-        assert!(tall.frame_rate(&info) <= 60.0);
+        assert_eq!((tall.size(&info).1, tall.frame_rate(&info)), (1440, 144.0));
         // Without a size, the source's is just the source's.
         assert!(!Output { fps: Some(144), height: Some(1440), ..Default::default() }.changes_video(&info));
+    }
+
+    /// A smaller picture only past the line: a 1080p240 clip under 100 MB
+    /// keeps 1080p up to about 68 s (11 Mbit/s), and steps down a height
+    /// at a time after.
+    #[test]
+    fn a_smaller_picture_only_past_the_line() {
+        let up = Output { max_mb: Some(100), mix_only: true, ..Default::default() };
+        let height = |secs: f64| made(&recording(secs, 240.0), up).0;
+        assert_eq!(height(65.0), 1080);
+        assert_eq!(height(72.0), 720);
+        assert_eq!(height(145.0), 720);
+        assert_eq!(height(155.0), 540);
+        assert_eq!(height(250.0), 540);
+        assert_eq!(height(270.0), 480);
+        assert_eq!(height(330.0), 360);
+        // Every length keeps all 240 frames a second.
+        for secs in [10.0, 65.0, 72.0, 155.0, 330.0, 600.0] {
+            assert_eq!(made(&recording(secs, 240.0), up).1, 240.0, "{secs} s");
+        }
+        // The line counts the frame rate: a bitrate that starves 1080p240
+        // carries 1080p60, but 240 fps takes far less than 4 times 60's.
+        let starved = 9_000.0;
+        assert!(!carries(starved, (1920, 1080), 240.0, VideoCodec::H264) && carries(starved, (1920, 1080), 60.0, VideoCodec::H264));
+        assert!((rate_cost(240.0) / rate_cost(60.0) - 1.74).abs() < 0.01, "{}", rate_cost(240.0));
+        assert!((rate_cost(60.0) / rate_cost(30.0) - 1.32).abs() < 0.01, "{}", rate_cost(30.0));
+    }
+
+    /// A lower rate chosen is kept, and the picture is picked for it: fewer
+    /// frames leave more of the bitrate to each, so a bigger picture.
+    #[test]
+    fn a_rate_chosen_is_kept() {
+        let info = recording(180.0, 240.0);
+        let sixty = Output { max_mb: Some(100), mix_only: true, fps: Some(60), ..Default::default() };
+        let (h, fps, _, bytes) = made(&info, sixty);
+        assert_eq!((h, fps), (720, 60.0));
+        assert!(bytes <= 100 << 20, "{bytes}");
+        // The clip's own rate chosen is the clip's own: as with none.
+        let own = Output { fps: Some(240), ..sixty };
+        let (h, fps, ..) = made(&info, own);
+        assert_eq!((h, fps), (540, 240.0));
     }
 
     /// A size to fit under is the most it takes, not what it's made to
@@ -2172,7 +2607,7 @@ mod tests {
     /// its picture needs, not as big as the size.
     #[test]
     fn a_size_is_a_ceiling() {
-        let info = ClipInfo { duration: 10.0, fps: 60.0, width: 1920, height: 1080, video_kbps: Some(15_000), audio: Vec::new(), id: None, bt601: false };
+        let info = ClipInfo { duration: 10.0, fps: 60.0, width: 1920, height: 1080, codec: VideoCodec::H264, video_kbps: Some(15_000), audio: Vec::new(), id: None, bt601: false };
         let edit = |output| Edit { start: 0.0, end: 10.0, cuts: Vec::new(), tracks: Vec::new(), output, speed: Vec::new() };
         let o = Output { height: Some(720), max_mb: Some(100), ..Default::default() };
         let k = o.video_kbps_for(&info, &edit(o)).unwrap();
@@ -2182,6 +2617,22 @@ mod tests {
         // Tight, the size is what decides.
         let tight = Output { max_mb: Some(5), ..o };
         assert!(tight.video_kbps_for(&info, &edit(tight)).unwrap() < k);
+    }
+
+    /// ffmpeg writes no AV1 into MOV: AV1 made into a MOV file (a MOV clip
+    /// edited in place) is H.264 instead, a bitrate chosen carried over to
+    /// the same detail. H.264 asked for is as it is.
+    #[test]
+    fn av1_into_mov_is_h264() {
+        let info = ClipInfo { duration: 10.0, fps: 60.0, width: 1920, height: 1080, codec: VideoCodec::Av1, video_kbps: Some(9_000), audio: Vec::new(), id: None, bt601: false };
+        let av1 = Output { codec: Some(OutputCodec::Av1), video_kbps: Some(9_000), ..Default::default() };
+        let made = av1.made_here(&info, true);
+        assert_eq!((made.codec, made.video_kbps), (Some(OutputCodec::H264), Some(14_400)));
+        // The clip's own codec, AV1, into MOV: H.264 too.
+        assert_eq!(Output::default().made_here(&info, true).codec, Some(OutputCodec::H264));
+        let h264 = Output { codec: Some(OutputCodec::H264), ..av1 };
+        assert_eq!(h264.made_here(&info, true), h264);
+        assert_eq!(h264.made_here(&info, false), h264);
     }
 
     #[test]
@@ -2322,6 +2773,17 @@ mod tests {
 #[cfg(test)]
 mod cut_render_tests {
     use super::*;
+
+    /// Whether `samples` of sound (at the preview rate) last as long as a
+    /// picture of `secs`, to a few samples: never short (a part short of
+    /// sound, cut from where a seek landed, left the picture a frame short).
+    /// ffmpeg 8 (Linux's release) can't mark where AAC's last frame of 1024
+    /// samples ends, so there the sound runs on in silence to its end; 9
+    /// (Windows', macOS') ends it with the picture.
+    fn as_long_as(samples: usize, secs: f64) -> bool {
+        let lasts = samples as f64 / PREVIEW_RATE as f64;
+        lasts > secs - 0.002 && lasts < secs + 1024.0 / 48_000.0 + 0.002
+    }
 
     /// A 6 s clip made by ffmpeg: a picture that changes every frame, 30 fps
     /// with a keyframe each second (as recordings have), and a tone that's a
@@ -2471,9 +2933,8 @@ mod cut_render_tests {
         assert!(step < 0.03, "a click at the join: a step of {step}");
         let rms = |s: &[f32]| (s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32).sqrt();
         assert!(rms(&left[join - 240..join + 240]) > 0.5 * rms(&left[join - 4800..join - 2400]), "the sound dips at the join");
-        // As long as the picture, to a few samples: a part short of sound
-        // (cut from where a seek landed) leaves the picture a frame short.
-        assert!((left.len() as f64 / PREVIEW_RATE as f64 - 3.1).abs() < 0.002, "the sound lasts {} s", left.len() as f64 / PREVIEW_RATE as f64);
+        // As long as the picture.
+        assert!(as_long_as(left.len(), 3.1), "the sound lasts {} s", left.len() as f64 / PREVIEW_RATE as f64);
 
         // From 2 s in, where a seek in the sound lands 5 ms late: still every
         // sample and every frame.
@@ -2482,7 +2943,7 @@ mod cut_render_tests {
         let frames = ffprobe().args(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"]).arg(&out).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&frames.stdout).trim(), "30");
         let sound = decode_audio(&out, 1).unwrap();
-        assert!((sound.len() as f64 / 2.0 / PREVIEW_RATE as f64 - 1.0).abs() < 0.002, "the sound lasts {} s", sound.len() as f64 / 2.0 / PREVIEW_RATE as f64);
+        assert!(as_long_as(sound.len() / 2, 1.0), "the sound lasts {} s", sound.len() as f64 / 2.0 / PREVIEW_RATE as f64);
 
         // Every track muted, the mix made of silence: still every frame, and
         // every sound as long as the picture. (Ended by the shortest stream,
@@ -2494,8 +2955,8 @@ mod cut_render_tests {
         let frames = ffprobe().args(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"]).arg(&out).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&frames.stdout).trim(), "93", "every frame, every track muted");
         for stream in 0..2 {
-            let secs = decode_audio(&out, stream).unwrap().len() as f64 / 2.0 / PREVIEW_RATE as f64;
-            assert!((secs - 3.1).abs() < 0.002, "sound {stream} lasts {secs} s, every track muted");
+            let samples = decode_audio(&out, stream).unwrap().len() / 2;
+            assert!(as_long_as(samples, 3.1), "sound {stream} lasts {} s, every track muted", samples as f64 / PREVIEW_RATE as f64);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2700,6 +3161,41 @@ mod export_bench {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_codec_export_scales_source_bitrate() {
+        let h264 = ClipInfo {
+            duration: 10.0,
+            fps: 60.0,
+            width: 1920,
+            height: 1080,
+            codec: VideoCodec::H264,
+            video_kbps: Some(15_000),
+            audio: Vec::new(),
+            id: None,
+            bt601: false,
+        };
+        let mut to_av1 = Edit::new(&h264);
+        to_av1.output.codec = Some(OutputCodec::Av1);
+        assert!(to_av1.output.changes_video(&h264));
+        assert_eq!(to_av1.output.video_kbps_for(&h264, &to_av1), Some(9_375));
+        to_av1.output.video_kbps = Some(9_000);
+        assert_eq!(to_av1.output.effective(&h264).video_kbps, Some(9_000));
+
+        let av1 = ClipInfo { codec: VideoCodec::Av1, video_kbps: Some(9_500), ..h264.clone() };
+        let mut to_h264 = Edit::new(&av1);
+        to_h264.output.codec = Some(OutputCodec::H264);
+        assert!(to_h264.output.changes_video(&av1));
+        assert_eq!(to_h264.output.video_kbps_for(&av1, &to_h264), Some(15_200));
+        // H.264 Balanced (15 Mbps) stays below the scaled ceiling (15.2 Mbps).
+        to_h264.output.video_kbps = Some(15_000);
+        assert_eq!(to_h264.output.effective(&av1).video_kbps, Some(15_000));
+
+        // Imported non-H.264/AV1 clip: Original keeps stream copy, explicit H.264 re-encodes.
+        let other = ClipInfo { codec: VideoCodec::Other, ..h264 };
+        assert!(!Output::default().changes_video(&other));
+        assert!(Output { codec: Some(OutputCodec::H264), ..Output::default() }.changes_video(&other));
     }
 
     /// How long exports take (HC_SRC: a 60 fps clip with sound; HC_FAST: a

@@ -12,6 +12,8 @@ It makes:
 - icon.ico: the .exe's icon, from icon-tile.svg at each size Windows uses.
 - icon-tile-256.png: the window's icon while running (the taskbar's).
 - tray/glyph-N.png: the tray, the tile drawn at each size trays use.
+- tray/{clipping,recording,streaming}-N.png: the tray while capturing, the
+  tile in the state's colour (the app's own: theme.rs) with the V still white.
 - glyph-icon/N.png: Linux's icon theme (the tile).
 - tray-mac.png: macOS's menu bar (the glyph, a template image).
 - glyph.png: the empty library page (the glyph in white, tinted at runtime).
@@ -42,6 +44,26 @@ def tile_icon(size: int) -> Image.Image:
     return render("icon-tile-small.svg" if size <= 32 else "icon-tile.svg", size)
 
 
+# The tray's capturing states, in the app's colours (theme.rs, DARK).
+STATES = {"clipping": (0x3D, 0xD6, 0x8C), "recording": (0xFF, 0x50, 0x50), "streaming": (0xA9, 0x70, 0xFF)}
+
+
+def tint_tile(tile: Image.Image, rgb: tuple) -> Image.Image:
+    """The tile with its near-black plate in rgb, the white V (and its soft
+    edges) kept white."""
+    plate = 28  # the plate's brightest channel (21, 18, 28)
+    out = tile.copy()
+    px = out.load()
+    for y in range(out.height):
+        for x in range(out.width):
+            r, g, b, a = px[x, y]
+            if a == 0:
+                continue
+            t = min(max((max(r, g, b) - plate) / (255 - plate), 0.0), 1.0)
+            px[x, y] = tuple(round(c * (1 - t) + 255 * t) for c in rgb) + (a,)
+    return out
+
+
 def main() -> None:
     os.makedirs(os.path.join(ASSETS, "tray"), exist_ok=True)
     os.makedirs(os.path.join(ASSETS, "glyph-icon"), exist_ok=True)
@@ -55,7 +77,10 @@ def main() -> None:
 
     # The tray, at each size it's shown (so Windows never scales it).
     for s in (16, 20, 24, 28, 32, 40, 48, 64):
-        tile_icon(s).save(os.path.join(ASSETS, "tray", f"glyph-{s}.png"))
+        tile = tile_icon(s)
+        tile.save(os.path.join(ASSETS, "tray", f"glyph-{s}.png"))
+        for name, rgb in STATES.items():
+            tint_tile(tile, rgb).save(os.path.join(ASSETS, "tray", f"{name}-{s}.png"))
 
     # Linux's icon theme.
     for s in (16, 22, 24, 32, 48, 64, 96, 128, 192, 256):

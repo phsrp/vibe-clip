@@ -7,6 +7,11 @@
 //! to another camera or display gets the new one's. Only [`Feeds::update`]
 //! changes what's there, on the pacer's thread, once per frame; converters
 //! take up the change at their next frame (see [`Feeds::generation`]).
+//!
+//! Each Display and Window source that shows is frame blended and timed by
+//! the pacer, as the recording's own capture is (`super::Source`): the
+//! recording's and the stream's frames draw it from its blend
+//! ([`Feeds::set_blend`]), the preview from its newest picture.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +19,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::camera::CameraLayer;
-use super::d3d::{self, Gpu, Latest};
+use super::d3d::{self, CaptureRate, Gpu, Latest};
 use super::system;
 use crate::layers::{Layer, LayerSource, SharedLayers};
 
@@ -27,17 +32,22 @@ pub(crate) struct Feeds {
     /// Each layer's own picture source, by layer id (none for the main
     /// picture): changed by `update` only.
     feeds: Mutex<Vec<(u64, Feed)>>,
+    /// Each frame blended Display and Window source's blend for the frame
+    /// being made, by layer id (see `super::FrameBlend`): what the
+    /// recording's frames draw it from. Set by the frame pacer.
+    blends: Mutex<Vec<(u64, Arc<Latest>)>>,
     /// Goes up each time a layer gets another picture, or loses one.
     generation: AtomicU64,
-    /// The rate a display's captured at.
-    fps: u32,
+    /// The rate a display or window is captured at (packed [`CaptureRate`]),
+    /// shared with the captures, which take up a change.
+    rate: Arc<AtomicU64>,
 }
 
 /// One layer's picture.
 enum Feed {
     Camera { device: String, format: Option<crate::webcam::Format>, layer: CameraLayer },
     Display { id: String, display: CaptureFeed },
-    Window { app: String, window: CaptureFeed },
+    Window { app: String, window: WindowFeed },
     Browser { url: String, size: (u32, u32), css: String, page: CaptureFeed },
     /// A picture or a colour, uploaded once.
     Still { of: Still, latest: Arc<Latest> },
@@ -60,7 +70,8 @@ impl Feed {
     fn latest(&self) -> &Arc<Latest> {
         match self {
             Feed::Camera { layer, .. } => &layer.latest,
-            Feed::Display { display: c, .. } | Feed::Window { window: c, .. } | Feed::Browser { page: c, .. } => &c.latest,
+            Feed::Display { display: c, .. } | Feed::Browser { page: c, .. } => &c.latest,
+            Feed::Window { window, .. } => &window.latest,
             Feed::Still { latest, .. } | Feed::Animated { latest, .. } => latest,
             Feed::Video { video, .. } => &video.latest,
         }
@@ -111,8 +122,15 @@ fn still_texture(gpu: &Gpu, image: &crate::StillImage) -> anyhow::Result<Arc<Lat
 }
 
 impl Feeds {
-    pub(crate) fn new(gpu: &Gpu, layers: SharedLayers, fps: u32) -> Arc<Self> {
-        let feeds = Arc::new(Self { gpu: gpu.clone(), layers, feeds: Mutex::new(Vec::new()), generation: AtomicU64::new(0), fps });
+    pub(crate) fn new(gpu: &Gpu, layers: SharedLayers, rate: CaptureRate) -> Arc<Self> {
+        let feeds = Arc::new(Self {
+            gpu: gpu.clone(),
+            layers,
+            feeds: Mutex::new(Vec::new()),
+            blends: Mutex::new(Vec::new()),
+            generation: AtomicU64::new(0),
+            rate: Arc::new(AtomicU64::new(rate.pack())),
+        });
         feeds.update();
         feeds
     }
@@ -126,9 +144,47 @@ impl Feeds {
         self.generation.load(Ordering::Acquire)
     }
 
-    /// Layer `id`'s picture, if it has one.
-    pub(crate) fn picture(&self, id: u64) -> Option<Arc<Latest>> {
+    /// Layer `id`'s picture, if it has one: its newest, or (`blended`) its
+    /// blend for the frame being made, while it has one (see `blends`).
+    pub(crate) fn picture(&self, id: u64, blended: bool) -> Option<Arc<Latest>> {
+        if blended && let Some((_, blend)) = self.blends.lock().unwrap().iter().find(|(i, _)| *i == id) {
+            return Some(blend.clone());
+        }
         self.feeds.lock().unwrap().iter().find(|(i, _)| *i == id).map(|(_, f)| f.latest().clone())
+    }
+
+    /// Layer `id`'s frames are drawn from `blend` from now on (none: from
+    /// its newest picture again).
+    pub(crate) fn set_blend(&self, id: u64, blend: Option<Arc<Latest>>) {
+        let mut blends = self.blends.lock().unwrap();
+        blends.retain(|(i, _)| *i != id);
+        blends.extend(blend.map(|b| (id, b)));
+        drop(blends);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The layers frame blended with the recording's own capture, each on
+    /// its own: each Display and Window source that shows and has its
+    /// capture (`LayerSource::frame_blended`), its capture, and what it is,
+    /// for the log.
+    pub(crate) fn frame_blended(&self) -> Vec<(u64, Arc<Latest>, String)> {
+        let layers = self.layers();
+        let feeds = self.feeds.lock().unwrap();
+        layers
+            .iter()
+            .filter(|l| l.shown() && l.source.frame_blended())
+            .filter_map(|l| match feeds.iter().find(|(id, _)| *id == l.id).map(|(_, f)| f)? {
+                Feed::Display { id, display } => Some((l.id, display.latest.clone(), format!("display {id}"))),
+                Feed::Window { app, window } => Some((l.id, window.latest.clone(), format!("window {app}"))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Displays and windows are captured at `rate` from now on (frame blending
+    /// changed).
+    pub(crate) fn set_rate(&self, rate: CaptureRate) {
+        self.rate.store(rate.pack(), Ordering::Relaxed);
     }
 
     /// Follow the layer list: a picture for each layer added (or changed
@@ -157,14 +213,14 @@ impl Feeds {
                     }
                 }
                 LayerSource::Camera { .. } => continue,
-                LayerSource::Display { id, .. } => match CaptureFeed::start(&self.gpu, Target::Display(id.clone()), self.fps) {
+                LayerSource::Display { id, .. } => match CaptureFeed::start(&self.gpu, Target::Display(id.clone()), self.rate.clone()) {
                     Ok(display) => Feed::Display { id: id.clone(), display },
                     Err(e) => {
                         eprintln!("display layer: {e:#}");
                         continue;
                     }
                 },
-                LayerSource::Window { app, .. } => match CaptureFeed::start(&self.gpu, Target::Window(app.clone()), self.fps) {
+                LayerSource::Window { app, hook, .. } => match WindowFeed::start(&self.gpu, app.clone(), hook.auto, self.rate.clone()) {
                     Ok(window) => Feed::Window { app: app.clone(), window },
                     Err(e) => {
                         eprintln!("window layer: {e:#}");
@@ -173,7 +229,7 @@ impl Feeds {
                 },
                 LayerSource::Browser { url, width, height, css, .. } => {
                     let host = super::browser::BrowserHost::start(url.clone(), *width, *height, css.clone());
-                    match CaptureFeed::start(&self.gpu, Target::Browser(host), self.fps) {
+                    match CaptureFeed::start(&self.gpu, Target::Browser(host), self.rate.clone()) {
                         Ok(page) => Feed::Browser { url: url.clone(), size: (*width, *height), css: css.clone(), page },
                         Err(e) => {
                             eprintln!("browser layer: {e:#}");
@@ -231,7 +287,8 @@ impl Feeds {
         }
         for (id, feed) in feeds.iter_mut() {
             // An animated picture's frame showing now, uploaded as it
-            // changes; a video told whether it shows (and how it plays).
+            // changes; a video told whether it shows (and how it plays); a
+            // window whether game capture is on for it.
             match feed {
                 Feed::Animated { of, latest, start, showing: Some(showing) } => {
                     let at = frame_at(&of.0, start.elapsed());
@@ -245,6 +302,11 @@ impl Feeds {
                 Feed::Video { video, .. } => {
                     if let Some(LayerSource::Video { looped, restart, placement, .. }) = layers.iter().find(|l| l.id == *id).map(|l| &l.source) {
                         video.set(!placement.hidden, *looped, *restart);
+                    }
+                }
+                Feed::Window { window, .. } => {
+                    if let Some(LayerSource::Window { hook, .. }) = layers.iter().find(|l| l.id == *id).map(|l| &l.source) {
+                        window.hook.store(hook.auto, Ordering::Relaxed);
                     }
                 }
                 _ => {}
@@ -502,17 +564,15 @@ fn put_rgba(latest: &Latest, frame: &crate::decode::Picture, bgra: &mut Vec<u8>)
     latest.upload_bgra(bgra.as_ptr(), frame.width * 4, frame.width, frame.height);
 }
 
-/// What a [`CaptureFeed`] captures: a display by id, an app's main window
-/// by executable.
+/// What a [`CaptureFeed`] captures: a display by id, or a web page's window.
 enum Target {
     Display(String),
-    Window(String),
     /// A web page's window, once it's up.
     Browser(super::browser::BrowserHost),
 }
 
-/// Another display's, or an app window's, capture: Windows' own, on a thread
-/// of its own that starts it (and again, every few seconds, while it isn't
+/// Another display's, or a web page's, capture: Windows' own, on a thread of
+/// its own that starts it (and again, every few seconds, while it isn't
 /// there or its capture stopped: a window closed, opened again) and keeps
 /// it until it's dropped.
 struct CaptureFeed {
@@ -521,7 +581,8 @@ struct CaptureFeed {
 }
 
 impl CaptureFeed {
-    fn start(gpu: &Gpu, target: Target, fps: u32) -> anyhow::Result<Self> {
+    /// Captured at `rate` (packed [`CaptureRate`]), which can change while it runs.
+    fn start(gpu: &Gpu, target: Target, rate: Arc<AtomicU64>) -> anyhow::Result<Self> {
         // Room for any display (a window fits in the biggest; one bigger
         // is shrunk to fit): it can be another by the time it's found.
         let (w, h) = system::largest_display_box();
@@ -533,22 +594,19 @@ impl CaptureFeed {
             let mut said = None::<String>;
             let name = match &target {
                 Target::Display(id) => format!("display layer {id}"),
-                Target::Window(app) => format!("window layer {app}"),
                 Target::Browser(_) => "browser layer".to_owned(),
             };
             while !stop2.load(Ordering::Relaxed) {
+                let r = CaptureRate::unpack(rate.load(Ordering::Relaxed));
                 let started = match &target {
                     Target::Display(id) => system::connected_monitor(id)
                         .ok_or_else(|| anyhow::anyhow!("the display isn't connected"))
-                        .and_then(|monitor| d3d::monitor_item(monitor).and_then(|item| d3d::Capture::start(&gpu, &item, &latest2, d3d::Of::Display(monitor), fps)))
+                        .and_then(|monitor| d3d::monitor_item(monitor).and_then(|item| d3d::Capture::start(&gpu, &item, &latest2, d3d::Of::Display(monitor), r)))
                         .map(|c| (c, None)),
-                    Target::Window(app) => system::find_app_window(app)
-                        .ok_or_else(|| anyhow::anyhow!("{app} isn't open"))
-                        .and_then(|hwnd| d3d::window_item(hwnd).and_then(|item| d3d::Capture::start(&gpu, &item, &latest2, d3d::Of::Window(hwnd), fps)).map(|c| (c, Some(hwnd)))),
                     Target::Browser(host) => host
                         .window()
                         .ok_or_else(|| anyhow::anyhow!("the page isn't up yet"))
-                        .and_then(|hwnd| d3d::window_item(hwnd).and_then(|item| d3d::Capture::start(&gpu, &item, &latest2, d3d::Of::Page(hwnd), fps)).map(|c| (c, Some(hwnd)))),
+                        .and_then(|hwnd| d3d::window_item(hwnd).and_then(|item| d3d::Capture::start(&gpu, &item, &latest2, d3d::Of::Page(hwnd), r)).map(|c| (c, Some(hwnd)))),
                 };
                 match started {
                     Ok((capture, window)) => {
@@ -556,8 +614,15 @@ impl CaptureFeed {
                         // A window closed ends its capture; one hidden away
                         // (not minimized) is looked for again, it may be another.
                         let gone = |w: Option<windows::Win32::Foundation::HWND>| w.is_some_and(|h| !system::window_alive(h));
+                        let mut at = r;
                         while !stop2.load(Ordering::Relaxed) && !capture.is_closed() && !gone(window) {
                             thread::sleep(Duration::from_millis(50));
+                            // Frame blending changed: as fast as its looks.
+                            let now = CaptureRate::unpack(rate.load(Ordering::Relaxed));
+                            if now != at {
+                                capture.set_rate(now);
+                                at = now;
+                            }
                         }
                         latest2.forget();
                     }
@@ -583,6 +648,44 @@ impl CaptureFeed {
 }
 
 impl Drop for CaptureFeed {
+    /// Its thread stops the capture by itself.
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// An app window's capture for a Window source, on a thread of its own (see
+/// `super::follow_window`: Windows' own, or the game capture hook where a
+/// game needs it), until it's dropped.
+struct WindowFeed {
+    latest: Arc<Latest>,
+    stop: Arc<AtomicBool>,
+    /// The source's Game capture switch, taken up by the thread as it
+    /// changes (see [`Feeds::update`]).
+    hook: Arc<AtomicBool>,
+}
+
+impl WindowFeed {
+    /// `app`'s main window, by executable, with game capture on or off
+    /// (`hook`), at `rate` (packed [`CaptureRate`]): both can change while
+    /// it runs.
+    fn start(gpu: &Gpu, app: String, hook: bool, rate: Arc<AtomicU64>) -> anyhow::Result<Self> {
+        // Room for any display: a window fits in the biggest, one bigger is
+        // shrunk to fit.
+        let (w, h) = system::largest_display_box();
+        let latest = Latest::new(gpu, w, h)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let hook = Arc::new(AtomicBool::new(hook));
+        let (gpu, latest2, stop2, hook2) = (gpu.clone(), latest.clone(), stop.clone(), hook.clone());
+        thread::spawn(move || {
+            system::com_init();
+            super::follow_window(&gpu, &app, &hook2, &latest2, &rate, &stop2);
+        });
+        Ok(Self { latest, stop, hook })
+    }
+}
+
+impl Drop for WindowFeed {
     /// Its thread stops the capture by itself.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);

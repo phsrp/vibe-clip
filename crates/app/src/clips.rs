@@ -12,6 +12,11 @@ const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "mov", "webm", "avi"];
 /// Pictures: screenshots, ours or put in the library some other way.
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 
+/// Whether the file at `path` is a video the library shows.
+pub fn is_video(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEO_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
 /// Whether the file at `path` is a picture (a screenshot), not a video.
 pub fn is_image(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
@@ -36,9 +41,18 @@ pub struct Clip {
     /// What's kept beside it, in bytes: an edited clip's untouched original
     /// and its edit (`.vibeclip/<id>/`). 0 for a clip never edited.
     pub kept_bytes: u64,
+    /// Only in the cloud: its id there. Nothing's on this computer: `path`
+    /// is where it would be (its place in the library, which its
+    /// collections and markers go by), and it plays from the cloud.
+    pub cloud: Option<String>,
 }
 
 impl Clip {
+    /// Only in the cloud (no file here).
+    pub fn cloud_only(&self) -> bool {
+        self.cloud.is_some()
+    }
+
     /// A screenshot, not a video.
     pub fn is_image(&self) -> bool {
         is_image(&self.path)
@@ -228,6 +242,7 @@ fn scan_dir(lib: &Path, dir: &Path, folder: Option<&str>, any_edits: bool, ids: 
                 original,
                 folder: folder.map(str::to_owned),
                 kept_bytes,
+                cloud: None,
                 path,
             })
         })

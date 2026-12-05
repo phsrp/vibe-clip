@@ -121,6 +121,7 @@ pub(crate) fn open_dev(app: &mut App, names: &str) {
     use crate::inspector_ui::Editing;
     let webcam = app.settings.first_webcam().map(|w| w.key);
     let page = app.settings.visuals.iter().find(|v| matches!(v.visual, crate::settings::Visual::Browser { .. })).map(|v| v.key);
+    let window = app.settings.visuals.iter().find(|v| matches!(v.visual, crate::settings::Visual::Window { .. })).map(|v| v.key);
     for name in names.split(',').map(str::trim) {
         match name {
             "screen" => app.edit_layer(Layer::Screen),
@@ -131,6 +132,11 @@ pub(crate) fn open_dev(app: &mut App, names: &str) {
             }
             "page" => {
                 if let Some(k) = page {
+                    app.edit_layer(Layer::Visual(k));
+                }
+            }
+            "window" => {
+                if let Some(k) = window {
                     app.edit_layer(Layer::Visual(k));
                 }
             }
@@ -739,6 +745,8 @@ impl App {
             if capture::layers::MANY {
                 self.sources_view.add_displays = capture::list_screens();
                 self.windowed_apps = capture::list_windowed_apps();
+                // An app started since may be one whose sound can be.
+                self.window_sound.clear();
             }
         }
         let mut added: Option<crate::canvas_ui::Layer> = None;
@@ -789,7 +797,7 @@ impl App {
                         for app in self.windowed_apps.clone() {
                             let tex = self.app_icons.get(ui.ctx(), &app.id).map(|t| t.id());
                             if Item::new(app.name.clone()).image(tex).show(ui).clicked() {
-                                added = Some(crate::canvas_ui::Layer::Visual(self.add_visual(Visual::Window { app: app.id, name: app.name })));
+                                added = Some(crate::canvas_ui::Layer::Visual(self.add_visual(Visual::Window { app: app.id, name: app.name, sound: true, game_capture: true })));
                             }
                         }
                     });
@@ -1180,6 +1188,10 @@ impl App {
                 {
                     *sound = false;
                 }
+                // An app's: window layers showing it, their sound off.
+                if let SourceKind::App { bundle_id, .. } = &s.kind {
+                    self.settings.window_sounds_off(bundle_id);
+                }
                 self.toast_icon(egui_phosphor::regular::TRASH, format!("Removed {}", s.name));
             }
             CardAction::Settings => self.sources_view.editing = Some(crate::inspector_ui::Editing::Sound(self.settings.audio_sources[i].id.clone())),
@@ -1241,7 +1253,7 @@ impl App {
                 }).collect();
                 egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                     for app in self.sources_view.apps.clone() {
-                        let already = taken.contains(&app.id);
+                        let already = taken.iter().any(|t| crate::settings::same_app(t, &app.id));
                         let tex = self.app_icons.get(ui.ctx(), &app.id).map(|t| t.id());
                         let item = Item::new(app.name.clone()).image(tex).enabled(!already);
                         let item = if already { item.tip("Already added") } else { item };
@@ -1316,7 +1328,7 @@ impl App {
         let note = self.added_note(&self.settings.audio_sources[i]);
         let has_app_sources = self.settings.audio_sources.iter().any(|s| matches!(s.kind, SourceKind::App { .. }));
         let channel = self.live_audio.channel(id);
-        let listening = self.listening.as_ref().filter(|l| l.source == id).map(|l| l.monitor.latency_ms());
+        let listening = self.listening.as_ref().filter(|l| l.source == id).map(|l| (l.monitor.latency_ms(), l.monitor.output_error()));
         let meters = self.sources_view.meters.get(id).cloned().unwrap_or_default();
         let mut action: Option<CardAction> = None;
         // Its head: symbol, name (click to rename), switch, menu.
@@ -1567,8 +1579,10 @@ impl App {
                 l.row(row, |ui| {
                     crate::ui_kit::switch(ui, &mut self.settings.audio_sources[i].mono);
                 });
-                let note = match listening {
-                    Some(latency) => format!("Listening{}. Use headphones, or it feeds back.", latency.map_or(String::new(), |ms| format!(", {ms:.0} ms behind"))),
+                let note = match &listening {
+                    // Its output went, and no other would open yet.
+                    Some((_, Some(why))) => format!("Listening, but there's no sound output: {why}"),
+                    Some((latency, None)) => format!("Listening{}. Use headphones, or it feeds back.", latency.map_or(String::new(), |ms| format!(", {ms:.0} ms behind"))),
                     None => "Hear it through your headphones, to check it works and how it sounds".to_owned(),
                 };
                 let row = Row::new("Listen").note(note).warn(listening.is_some());
@@ -1692,14 +1706,17 @@ impl App {
     }
 
     /// What a source added while capturing doesn't have yet, said on its
-    /// card, and whether that leaves something out (a warning). The file's
-    /// tracks are set when the capture starts: a source added since is in
-    /// the clip's sound at once, with no track of its own, and in the track
-    /// of the rest of it if there is one. Without, the editor, which makes
-    /// the clip's sound again from the tracks, leaves it out. None for a
-    /// source the capture started with (its own track goes on, though it's
-    /// turned off and on), one it doesn't have, or one that's all there (as
-    /// it is while only streaming, once there's sound: a stream sends the
+    /// card, and whether that leaves something out (a warning). A clip has
+    /// the tracks there are when it's saved: a source added has its own
+    /// track from then on (or is in the one of the rest of the clip's
+    /// sound), so clips have it all. A recording's tracks are set when the
+    /// capture starts: a source added since is in the clip's sound at once,
+    /// with no track of its own, and in the track of the rest of it if
+    /// there is one. Without, the editor, which makes the clip's sound
+    /// again from the tracks, leaves it out. None for a source the capture
+    /// started with (its own track goes on, though it's turned off and on),
+    /// one it doesn't have, or one that's all there (as it is while only
+    /// clipping, or only streaming, once there's sound: a stream sends the
     /// clip's sound alone).
     fn added_note(&self, source: &AudioSourceCfg) -> Option<(String, bool)> {
         let has = |list: &[capture::sources::AudioSource]| list.iter().any(|s| s.id == source.id);
@@ -1839,10 +1856,11 @@ impl App {
                 let whole = frame.as_ref().is_some_and(|f| (f.recorded.0 as f32 / f.recorded.1.max(1) as f32 - aspect).abs() < 0.01);
                 if !(whole && this.paint_preview(p, rect)) {
                     let text = match this.video_preview.as_ref().and_then(|(_, v)| v.error()) {
+                        _ if this.permission == capture::Permission::Denied => "Screen Recording isn't allowed".to_owned(),
                         Some(e) => format!("No preview: {e}"),
                         None => "Starting preview…".to_owned(),
                     };
-                    p.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(13.0), Color32::from_gray(170));
+                    preview_message(p, rect, &text);
                 }
                 let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(sw as f32, sh as f32));
                 let kept = egui::Rect::from_min_size(egui::pos2(x as f32, y as f32), egui::vec2(w as f32, h as f32));
@@ -2100,9 +2118,7 @@ impl App {
             let p = ui.painter();
             let pal = crate::theme::pal(ui);
             p.rect_filled(rect, 6.0, pal.stage);
-            let message = |text: &str| {
-                p.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(13.0), Color32::from_gray(170));
-            };
+            let message = |text: &str| preview_message(p, rect, text);
             let drawn = self.paint_preview(p, rect);
             // Its edge, so it's clear where the video ends (a dark picture
             // on the dark page).
@@ -2111,7 +2127,11 @@ impl App {
             // the last picture stays up; the message is only for when there's
             // none to show. With every source off, the video is black: said.
             let any_on = self.layer_order().into_iter().any(|l| self.layer_enabled(l));
+            // Not allowed to see the screen: that, and what to do, in the
+            // preview's place (below, once it's laid out).
+            let denied = self.permission == capture::Permission::Denied && !drawn;
             match self.video_preview.as_ref().and_then(|(_, p)| p.error()) {
+                _ if denied => {}
                 Some(e) => message(&format!("No preview: {e}")),
                 None if !drawn => message("Starting preview…"),
                 None if !any_on => message("Nothing's in your video: show a source in the list below"),
@@ -2119,6 +2139,10 @@ impl App {
             }
             if frame.is_some() {
                 self.canvas_on_preview(ui, rect, room, &response);
+            }
+            #[cfg(target_os = "macos")]
+            if denied {
+                self.screen_preview_notice(ui, rect);
             }
         }
     }
@@ -2489,19 +2513,33 @@ fn added_source_note(state: crate::RecState, started: &[capture::sources::AudioS
     }
     // Streaming alone writes no file, and a stream sends the mix: a source
     // added goes into it at once (and one left out of the mix never does).
-    if !(state.clipping || state.recording) {
+    // Clips have the tracks there are when they're saved: its own from now
+    // on, or the rest of the clip's sound's.
+    if !state.recording {
         return None;
     }
+    // The recording's tracks are the ones it started with. While clipping
+    // too, clips have it all, and what's said is of the recording.
+    let clipping = state.clipping;
+    let of = if clipping { " of the recording" } else { "" };
     if !source.in_mix {
+        if clipping && source.own_track {
+            return Some((format!("On its own track in clips now. Not in the recording until {again}: its own track starts then."), true));
+        }
         return Some((format!("Not recorded until {again}: its own track starts then."), true));
     }
     // In a track apart: the rest's, or there are no tracks apart.
     let kept = rest || tracks.len() == 1;
+    let (now, starts) = if clipping {
+        ("In the clip's sound now, and on its own track in clips.", "In the recording, its own track starts once")
+    } else {
+        ("In the clip's sound now.", "Its own track starts once")
+    };
     match (source.own_track, kept) {
-        (true, true) => Some((format!("In the clip's sound now. Its own track starts once {again}."), false)),
-        (true, false) => Some((format!("In the clip's sound now. Its own track starts once {again}; until then, changing track volumes in the editor leaves it out."), true)),
+        (true, true) => Some((format!("{now} {starts} {again}."), false)),
+        (true, false) => Some((format!("{now} {starts} {again}; until then, changing track volumes in the editor leaves it out{of}."), true)),
         (false, true) => None,
-        (false, false) => Some((format!("In the clip's sound now, but until {again}, changing track volumes in the editor leaves it out."), true)),
+        (false, false) => Some((format!("In the clip's sound now, but until {again}, changing track volumes in the editor leaves it out{of}."), true)),
     }
 }
 
@@ -2856,6 +2894,17 @@ pub(crate) fn from_db(db: f32) -> f32 {
     if db <= FADER_MIN_DB + 0.05 { 0.0 } else { 10f32.powf(db / 20.0) }
 }
 
+/// A line about the preview, in its middle: wrapped to fit inside it, as a
+/// capture's error can be long.
+fn preview_message(p: &egui::Painter, rect: egui::Rect, text: &str) {
+    let color = Color32::from_gray(170);
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), egui::FontId::proportional(13.0), color, (rect.width() - 48.0).max(80.0));
+    job.halign = egui::Align::Center;
+    let galley = p.layout_job(job);
+    let top = rect.center().y - galley.size().y / 2.0;
+    p.galley(egui::pos2(rect.center().x, top), galley, color);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2978,25 +3027,57 @@ mod tests {
         assert_eq!(note(doing(true, true, true)), Some((all.to_owned(), true)));
     }
 
+    /// Clips have the tracks there are when they're saved: a source added
+    /// while clipping is all there, on its own track or in the rest's.
     #[test]
-    fn a_source_added_while_clipping_says_what_it_waits_for() {
-        let clipping = doing(true, false, false);
+    fn a_source_added_while_clipping_is_all_there() {
+        let with_rest = [started("mic", true, true), started("desktop", true, false)];
+        let own_tracks = [started("mic", true, true)];
+        for started in [&with_rest[..], &own_tracks[..]] {
+            for (in_mix, own_track) in [(true, true), (true, false), (false, true)] {
+                assert_eq!(added_source_note(doing(true, false, false), started, &added(in_mix, own_track)), None);
+                assert_eq!(added_source_note(doing(true, false, true), started, &added(in_mix, own_track)), None);
+            }
+        }
+    }
+
+    /// A recording's tracks are the ones it started with: a source added
+    /// while recording waits for the next start for its own.
+    #[test]
+    fn a_source_added_while_recording_says_what_it_waits_for() {
+        let recording = doing(false, true, false);
         // A mic on its own track and the desktop in the mix alone: the rest
         // track keeps a source added in the mix.
         let with_rest = [started("mic", true, true), started("desktop", true, false)];
-        assert_eq!(added_source_note(clipping, &with_rest, &added(true, false)), None);
-        let (text, warn) = added_source_note(clipping, &with_rest, &added(true, true)).unwrap();
-        assert!(!warn && text.ends_with("Its own track starts once you stop clipping and start again."), "{text}");
+        assert_eq!(added_source_note(recording, &with_rest, &added(true, false)), None);
+        let (text, warn) = added_source_note(recording, &with_rest, &added(true, true)).unwrap();
+        assert!(!warn && text.ends_with("Its own track starts once you stop recording and start again."), "{text}");
         // Every source on its own track: none keeps it, so the editor's
         // track volumes leave it out.
         let own_tracks = [started("mic", true, true)];
-        let (text, warn) = added_source_note(clipping, &own_tracks, &added(true, false)).unwrap();
+        let (text, warn) = added_source_note(recording, &own_tracks, &added(true, false)).unwrap();
         assert!(warn && text.ends_with("changing track volumes in the editor leaves it out."), "{text}");
         // Out of the mix: only its own track takes it, once the capture
         // starts again.
-        let note = added_source_note(doing(true, false, true), &own_tracks, &added(false, true));
-        let wait = "Not recorded until you stop clipping and streaming and start again: its own track starts then.";
+        let note = added_source_note(doing(false, true, true), &own_tracks, &added(false, true));
+        let wait = "Not recorded until you stop recording and streaming and start again: its own track starts then.";
         assert_eq!(note, Some((wait.to_owned(), true)));
+    }
+
+    /// Clipping and recording: clips have it all, what's said is of the
+    /// recording.
+    #[test]
+    fn a_source_added_while_clipping_and_recording_says_what_the_recording_waits_for() {
+        let both = doing(true, true, false);
+        let with_rest = [started("mic", true, true), started("desktop", true, false)];
+        let (text, warn) = added_source_note(both, &with_rest, &added(true, true)).unwrap();
+        let said = "In the clip's sound now, and on its own track in clips. In the recording, its own track starts once you stop clipping and recording and start again.";
+        assert_eq!((text.as_str(), warn), (said, false));
+        let own_tracks = [started("mic", true, true)];
+        let (text, warn) = added_source_note(both, &own_tracks, &added(true, false)).unwrap();
+        assert!(warn && text.ends_with("changing track volumes in the editor leaves it out of the recording."), "{text}");
+        let (text, _) = added_source_note(both, &own_tracks, &added(false, true)).unwrap();
+        assert!(text.starts_with("On its own track in clips now. Not in the recording until"), "{text}");
     }
 
     /// `held` dragged in the layers from the middle of its row to `to`
@@ -3190,3 +3271,4 @@ mod tests {
         assert_eq!(heard_twice(&sources, 0), None, "an app recorded nowhere doubles nothing");
     }
 }
+

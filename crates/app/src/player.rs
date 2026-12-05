@@ -26,6 +26,7 @@ use media::pcm::Pcm;
 use media::{ClipInfo, PREVIEW_RATE, TrackEdit};
 
 use crate::proxy::Proxy;
+use capture::sound_output::{Heard, Kept};
 #[cfg(hw_decode)]
 use capture::decode::Picture;
 #[cfg(hw_decode)]
@@ -235,6 +236,11 @@ struct Shared {
     /// those steps, so this says when the next frame can come up.
     moved_at_us: AtomicU64,
     step_us: AtomicU64,
+    /// When the sound output last called back, playing or not: one that
+    /// stops calling back is opened again ([`Output`]).
+    heard: Arc<Heard>,
+    /// Why there's no sound output, while there's none ([`Output`]).
+    output_error: Mutex<Option<String>>,
     /// How fast it plays (1.0 = as recorded), as `f32` bits.
     speed: AtomicU32,
     /// How loud you listen (the volume and mute shared by the player and the
@@ -287,6 +293,8 @@ impl Shared {
             pcm: Mutex::new(pcm),
             moved_at_us: AtomicU64::new(0),
             step_us: AtomicU64::new(0),
+            heard: Arc::default(),
+            output_error: Mutex::new(None),
             speed: AtomicU32::new(1.0f32.to_bits()),
             listen: AtomicU32::new(1.0f32.to_bits()),
             skips: Mutex::new(Vec::new()),
@@ -303,21 +311,111 @@ impl Shared {
     /// instead of every 16.7 (a stutter frame blending shows up). So between
     /// steps it's carried on by the time since the last one, from a step
     /// behind: it gets where the callback put it just as the next one comes,
-    /// and never jumps or goes back. A late callback holds it there.
+    /// and never jumps or goes back. A late callback holds it there, a
+    /// while; then it runs on by itself ([`Self::ran_on`]).
     fn now(&self) -> f64 {
+        self.at(uptime_us()) / PREVIEW_RATE as f64
+    }
+
+    /// [`Self::now`] at `now_us` ([`uptime`], µs), in stereo frames.
+    fn at(&self, now_us: f64) -> f64 {
         let pos = self.pos.load(Ordering::Relaxed) as f64;
-        let step_us = self.step_us.load(Ordering::Relaxed) as f64;
-        if !self.playing.load(Ordering::Relaxed) || step_us <= 0.0 {
-            return pos / PREVIEW_RATE as f64;
+        if !self.playing.load(Ordering::Relaxed) {
+            return pos;
         }
-        let since = (uptime() * 1e6 - self.moved_at_us.load(Ordering::Relaxed) as f64).clamp(0.0, step_us);
+        if let Some(on) = self.ran_on(now_us) {
+            return on;
+        }
+        let step_us = self.step();
+        let since = (now_us - self.moved_at_us.load(Ordering::Relaxed) as f64).clamp(0.0, step_us);
         // Source frames per µs.
         let rate = PREVIEW_RATE as f64 * self.speed() / 1e6;
         let behind = (pos - (step_us - since) * rate).max(0.0);
         // A step behind a jump over a cut lands in what's cut out: it's at
         // the frame after the cut by then.
         let cut = self.skips.lock().ok().and_then(|s| s.iter().find(|s| (s.from as f64..s.to as f64).contains(&behind)).copied());
-        cut.map_or(behind, |s| s.to as f64) / PREVIEW_RATE as f64
+        cut.map_or(behind, |s| s.to as f64)
+    }
+
+    /// How much sound a callback plays (µs): as much as the last one did,
+    /// or 10 ms before there's been one.
+    fn step(&self) -> f64 {
+        match self.step_us.load(Ordering::Relaxed) {
+            0 => 10_000.0,
+            us => us as f64,
+        }
+    }
+
+    /// Playing, with no callback for longer than the clock waits for one
+    /// ([`hold_us`]): where the playhead has run on to by the wall clock
+    /// since (stereo frames), over the cuts, up to where it stops. The
+    /// sound output has stopped calling back (its device went away, and
+    /// it's being opened on another, see [`Output`]), or there's none: the
+    /// picture plays on regardless, silent, and the sound comes in where
+    /// it is. (It ran on the sound alone, so it stood on the frame it was
+    /// at for as long as there was no sound: the first, when play was
+    /// pressed after the device had gone.)
+    fn ran_on(&self, now_us: f64) -> Option<f64> {
+        if !self.playing.load(Ordering::Relaxed) {
+            return None;
+        }
+        let step_us = self.step();
+        let over = now_us - self.moved_at_us.load(Ordering::Relaxed) as f64 - step_us - hold_us(step_us);
+        if over <= 0.0 {
+            return None;
+        }
+        let rate = PREVIEW_RATE as f64 * self.speed() / 1e6;
+        let skips = self.skips.lock().map(|s| s.clone()).unwrap_or_default();
+        let on = past_cuts(&skips, self.pos.load(Ordering::Relaxed) as f64, over * rate);
+        Some(on.min(self.end.load(Ordering::Relaxed) as f64))
+    }
+
+    /// Playing. Run on by itself to where it stops ([`Self::ran_on`]),
+    /// it's stopped there, as the callback stops it.
+    fn is_playing(&self) -> bool {
+        self.playing_at(uptime_us())
+    }
+
+    /// [`Self::is_playing`] at `now_us` ([`uptime`], µs).
+    fn playing_at(&self, now_us: f64) -> bool {
+        if !self.playing.load(Ordering::Relaxed) {
+            return false;
+        }
+        let end = self.end.load(Ordering::Relaxed);
+        if self.ran_on(now_us).is_some_and(|on| on >= end as f64) {
+            self.pos.store(end, Ordering::Relaxed);
+            self.playing.store(false, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Play from `pos`: the clock starts from there now, carried on by the
+    /// first callback (or by itself, if none comes: [`Self::ran_on`]).
+    fn start(&self) {
+        self.started_at_pos();
+        self.playing.store(true, Ordering::Relaxed);
+    }
+
+    /// Jump to stereo frame `to`: playing, the clock goes on from there now.
+    fn set_pos(&self, to: u64) {
+        self.started_at_pos();
+        self.pos.store(to, Ordering::Relaxed);
+    }
+
+    /// The clock reads `pos` now, as if a callback had just moved it there:
+    /// from a step ago, not from when one last did (paused a minute, it
+    /// would have run on a minute at once).
+    fn started_at_pos(&self) {
+        self.moved_at_us.store((uptime_us() - self.step()).max(0.0) as u64, Ordering::Relaxed);
+    }
+
+    /// Why there's no sound output (`None`: there is one).
+    fn set_output_error(&self, why: Option<String>) -> bool {
+        let Ok(mut error) = self.output_error.lock() else { return false };
+        let changed = *error != why;
+        *error = why;
+        changed
     }
 
     /// How long until the playhead ([`Self::now`]) shows `t` seconds.
@@ -328,12 +426,37 @@ impl Shared {
     }
 }
 
+/// How long the clock waits for a late callback, past its step, before it
+/// runs on by itself (µs): long enough for a busy PC's late callbacks (the
+/// sound would skip ahead to where the picture went), short enough that a
+/// sound output that's stopped holds the picture only a few frames.
+fn hold_us(step_us: f64) -> f64 {
+    (2.0 * step_us).max(50_000.0)
+}
+
+/// `by` stereo frames on from frame `from`, playing: past each cut it
+/// reaches, as the callback jumps them (`skips` in order).
+fn past_cuts(skips: &[Skip], from: f64, by: f64) -> f64 {
+    let mut at = from + by;
+    for s in skips {
+        if s.to as f64 > from && at >= s.from as f64 {
+            at += (s.to - s.from) as f64;
+        }
+    }
+    at
+}
+
+/// [`uptime`] in µs.
+fn uptime_us() -> f64 {
+    uptime() * 1e6
+}
+
 pub struct Player {
     source: PathBuf,
     info: ClipInfo,
     shared: Arc<Shared>,
-    _stream: Option<cpal::Stream>,
-    pub audio_error: Option<String>,
+    /// The sound output, but in a curtain ([`Self::hush`]).
+    output: Option<Output>,
     /// Latest frame for display.
     texture: Option<egui::TextureHandle>,
     /// That frame's colours, blurred wide: the stage's light (a frame on the
@@ -543,24 +666,27 @@ impl Player {
     }
 
     fn with_pcm(ctx: &egui::Context, source: &Path, info: ClipInfo, pcm: Arc<Pcm>, gains: Vec<TrackEdit>, scrubs: bool) -> Self {
-        let (shared, stream, audio_error) = sound(pcm, gains);
+        let shared = shared_for(pcm, gains);
+        let output = Output::start(shared.clone(), Some(ctx.clone()));
 
         let (still_tx, still_rx) = still_worker(ctx, source, nv12_size(&info));
 
-        let video = open_video(ctx, source, info.fps);
-        let proxy = video.is_none().then(|| Proxy::build(ctx, source, info.fps, total_frames(&info)));
+        let use_proxy = crate::proxy::needs_proxy(&info);
+        let video = if use_proxy { None } else { open_video(ctx, source, info.fps) };
+        // Played from the cloud: no proxy (it would read the whole clip again
+        // while its copy comes down; the player moves onto that).
+        let proxy = (video.is_none() && !media::is_url(source)).then(|| Proxy::build(ctx, source, info.fps, total_frames(&info)));
         // `VIBECLIP_SCRUB_ENGINE=0`: scrub through the playback decoder
         // instead, to compare (as it does where the engine can't start).
         #[cfg(hw_decode)]
-        let scrub_opening = video.as_ref().filter(|_| scrubs && std::env::var_os("VIBECLIP_SCRUB_ENGINE").is_none_or(|v| v != "0")).map(|_| open_engine(ctx, source, &info));
+        let scrub_opening = video.as_ref().filter(|_| scrubs && !use_proxy && std::env::var_os("VIBECLIP_SCRUB_ENGINE").is_none_or(|v| v != "0")).map(|_| open_engine(ctx, source, &info));
         #[cfg(not(hw_decode))]
         let _ = scrubs;
         Self {
             source: source.to_path_buf(),
             info,
             shared,
-            _stream: stream,
-            audio_error,
+            output: Some(output),
             texture: None,
             glow: None,
             display: None,
@@ -634,7 +760,7 @@ impl Player {
     /// same file): it plays on, with `pcm`'s tracks mixed by `gains`; speed,
     /// scrubbing and cuts start afresh. Its file is as it was: the handoff is
     /// dropped when the clip's files change.
-    pub fn adopt(&mut self, source: &Path, pcm: Arc<Pcm>, gains: Vec<TrackEdit>) -> bool {
+    pub fn adopt(&mut self, ctx: &egui::Context, source: &Path, pcm: Arc<Pcm>, gains: Vec<TrackEdit>) -> bool {
         if self.source != source {
             return false;
         }
@@ -651,13 +777,9 @@ impl Player {
         self.stepping = false;
         self.set_cuts(&[]);
         // Hushed for a curtain and handed straight back (a quick switch
-        // back): its sound comes back. The sound is what moves the clock;
-        // without it, it would stand still, saying it plays.
-        if self._stream.is_none() {
-            (self._stream, self.audio_error) = match start_audio(self.shared.clone()) {
-                Ok(s) => (Some(s), None),
-                Err(e) => (None, Some(e)),
-            };
+        // back): its sound comes back.
+        if self.output.is_none() {
+            self.output = Some(Output::start(self.shared.clone(), Some(ctx.clone())));
         }
         true
     }
@@ -666,8 +788,15 @@ impl Player {
     /// picture, while the player taking its place starts.
     pub fn hush(&mut self) {
         self.pause();
-        self._stream = None;
+        self.output = None;
         self.stepping = false;
+    }
+
+    /// Why there's no sound, while there's none: no output device, or the
+    /// one there is wouldn't open (it's tried again now and then, and the
+    /// picture plays on meanwhile).
+    pub fn audio_error(&self) -> Option<String> {
+        self.output.as_ref().and(self.shared.output_error.lock().ok()?.clone())
     }
 
     /// What the window is doing ([`Window`]), each frame. While it isn't
@@ -829,7 +958,7 @@ impl Player {
         handoff: Option<Self>,
     ) -> (Self, Option<Self>, bool) {
         let mut handoff = handoff;
-        let taken = handoff.as_mut().is_some_and(|p| p.adopt(source, pcm.clone(), gains.clone()));
+        let taken = handoff.as_mut().is_some_and(|p| p.adopt(ctx, source, pcm.clone(), gains.clone()));
         if taken {
             return (handoff.expect("just taken over"), None, true);
         }
@@ -855,7 +984,7 @@ impl Player {
     }
 
     fn sound_playing(&self) -> bool {
-        self.shared.playing.load(Ordering::Relaxed)
+        self.shared.is_playing()
     }
 
     /// The hardware decoder, unless it's failed (then the ffmpeg path runs).
@@ -866,7 +995,7 @@ impl Player {
     /// Jump to `t` (seconds). Keeps playing if it was.
     pub fn seek(&mut self, t: f64) {
         let t = t.clamp(0.0, self.info.duration);
-        self.shared.pos.store(to_samples(t), Ordering::Relaxed);
+        self.shared.set_pos(to_samples(t));
         self.decoder = None; // restarts from the new position if playing
         self.after_cut = None;
         if self.is_playing() {
@@ -913,7 +1042,7 @@ impl Player {
             self.pending_start = Some(std::time::Instant::now());
             return;
         }
-        self.shared.playing.store(true, Ordering::Relaxed);
+        self.shared.start();
     }
 
     /// Play until `until` seconds: playing already (taken over from the
@@ -1053,7 +1182,7 @@ impl Player {
         }
         // The hardware decoder broke (or can't read this file): scrub from a
         // proxy after all.
-        if self.proxy.is_none() && self.hw().is_none() {
+        if self.proxy.is_none() && self.hw().is_none() && !media::is_url(&self.source) {
             self.proxy = Some(Proxy::build(ctx, &self.source, self.info.fps, total_frames(&self.info)));
             #[cfg(hw_decode)]
             {
@@ -1114,7 +1243,7 @@ impl Player {
                 if ready || since.elapsed() >= FFMPEG_START_WAIT {
                     trace!("sound starts after {:.0} ms (frame ready: {ready})", since.elapsed().as_secs_f64() * 1000.0);
                     self.pending_start = None;
-                    self.shared.playing.store(true, Ordering::Relaxed);
+                    self.shared.start();
                 }
             }
             if let Some(dec) = &mut self.decoder {
@@ -1283,7 +1412,7 @@ impl Player {
             if v.has(want) || waited >= self.pending_wait || since.elapsed() >= std::time::Duration::from_millis(1500) {
                 trace!("sound starts after {:.0} ms (frame ready: {})", since.elapsed().as_secs_f64() * 1000.0, v.has(want));
                 self.pending_start = None;
-                self.shared.playing.store(true, Ordering::Relaxed);
+                self.shared.start();
             }
             if let Some(p) = v.take_upto(want) {
                 self.show_picture(ctx, p);
@@ -2017,35 +2146,116 @@ impl Scrub {
 }
 
 /// What the audio callback and the player share, for `pcm`'s tracks mixed
-/// by `gains`, and the sound output playing it (or why there's none).
-fn sound(pcm: Arc<Pcm>, gains: Vec<TrackEdit>) -> (Arc<Shared>, Option<cpal::Stream>, Option<String>) {
+/// by `gains`.
+fn shared_for(pcm: Arc<Pcm>, gains: Vec<TrackEdit>) -> Arc<Shared> {
     let n = pcm.len();
-    let shared = Arc::new(Shared::new(Mix { tracks: gains, track_levels: vec![(0.0, 0.0); n], master_level: (0.0, 0.0), master_stereo: Default::default() }, pcm));
-    let (stream, audio_error) = match start_audio(shared.clone()) {
-        Ok(s) => (Some(s), None),
-        Err(e) => (None, Some(e)),
-    };
-    (shared, stream, audio_error)
+    Arc::new(Shared::new(Mix { tracks: gains, track_levels: vec![(0.0, 0.0); n], master_level: (0.0, 0.0), master_stereo: Default::default() }, pcm))
 }
 
-/// Opens the default output device and mixes the tracks into it.
-fn start_audio(shared: Arc<Shared>) -> Result<cpal::Stream, String> {
+/// The sound output a player plays through: a stream on the default output
+/// device, kept open through device changes by a thread of its own
+/// ([`capture::sound_output`]). The clock runs on by itself while there's
+/// none ([`Shared::ran_on`]): it ran on the sound alone, so a player whose
+/// device had gone stood on its first frame when play was pressed.
+/// Dropped, it's silent at once, and its thread lets go of the stream.
+struct Output {
+    shared: Arc<Shared>,
+    _kept: Option<Kept>,
+}
+
+impl Output {
+    /// Open the default output for `shared`, on its own thread: `repaint`
+    /// is woken when whether there's sound changes (for the words saying
+    /// there's none).
+    fn start(shared: Arc<Shared>, repaint: Option<egui::Context>) -> Self {
+        let (playing, told) = (shared.clone(), shared.clone());
+        let kept = Kept::start(
+            "sound output",
+            shared.heard.clone(),
+            move |_, errors| start_audio(playing.clone(), errors),
+            move |why| {
+                told.set_output_error(why.map(str::to_owned));
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
+                }
+            },
+        );
+        let kept = kept.inspect_err(|e| {
+            shared.set_output_error(Some(format!("couldn't start its thread: {e}")));
+        });
+        Self { shared, _kept: kept.ok() }
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        self.shared.playing.store(false, Ordering::Relaxed);
+        self.shared.scrubbing.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Opens the default output device and mixes the tracks into it; cpal's
+/// errors go to `errors`. With what it opened, for the log.
+fn start_audio(shared: Arc<Shared>, errors: impl FnMut(cpal::Error) + Send + 'static) -> Result<(cpal::Stream, String), String> {
     let device = cpal::default_host().default_output_device().ok_or("no audio output device")?;
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let channels = supported.channels() as usize;
     let out_rate = supported.sample_rate() as f64;
     let config = cpal::StreamConfig { channels: supported.channels(), sample_rate: supported.sample_rate(), buffer_size: cpal::BufferSize::Default };
+    let name = device.description().map_or_else(|_| "the default output".to_owned(), |d| d.name().to_owned());
+    let what = format!("{name} ({} Hz, {channels} channel{})", out_rate as u32, if channels == 1 { "" } else { "s" });
+    let listen = shared.clone();
+    trace!("audio output: {} Hz, {} channels, buffer {:?}", out_rate, channels, supported.buffer_size());
+    let mut mix = mixer(shared, out_rate, channels);
+    let muted = dev_muted();
+    // Recorded like any other app's sound (desktop capture leaves Vibe Clip
+    // out, see `capture::sources::own_sound`).
+    let mut recorded = capture::sources::own_sound::Playing::at(out_rate as u32);
+    let stream = device
+        .build_output_stream::<f32, _, _>(
+            config,
+            move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                let ts = info.timestamp();
+                let heard_in = ts.playback.duration_since(ts.callback);
+                mix(out, heard_in);
+                let gain = f32::from_bits(listen.listen.load(Ordering::Relaxed));
+                if muted || gain == 0.0 {
+                    out.fill(0.0);
+                } else if gain < 1.0 {
+                    out.iter_mut().for_each(|x| *x *= gain);
+                }
+                // Silence needn't be handed over: a gap is silent.
+                if out.iter().any(|&x| x != 0.0) {
+                    recorded.push_frames(out, channels, heard_in.as_secs_f64().min(0.5));
+                }
+            },
+            errors,
+            // Windows waits for the device's activation with no limit
+            // otherwise, and a device in the middle of changing could hold
+            // the opening thread for good. Given up on, it's tried again
+            // ([`capture::sound_output::keep`]). (macOS waits this long for a device's rate
+            // to change; ALSA's stream thread looks at the device at least
+            // this often.)
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .map_err(|e| format!("{name}: {e}"))?;
+    stream.play().map_err(|e| format!("{name}: {e}"))?;
+    Ok((stream, what))
+}
+
+/// The audio callback: `out` (`channels` samples a frame, `out_rate`
+/// frames a second) filled with the mix at the playhead, which it moves on
+/// (heard `heard_in` from now, for the debug log).
+fn mixer(shared: Arc<Shared>, out_rate: f64, channels: usize) -> impl FnMut(&mut [f32], std::time::Duration) + Send + 'static {
     // Source frames advanced per output frame at normal speed (1.0 when the
     // device runs at 48 kHz).
     let base_step = PREVIEW_RATE as f64 / out_rate;
     let mut frac = 0.0f64;
     let mut was_playing = false;
     let mut scrub = Scrub::new(out_rate);
-    let listen = shared.clone();
-    trace!("audio output: {} Hz, {} channels, buffer {:?}", out_rate, channels, supported.buffer_size());
-
-    let mut mix = move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
+    move |out: &mut [f32], heard_in: std::time::Duration| {
         out.fill(0.0);
+        shared.heard.now();
         let pcm = match shared.pcm.lock() {
             Ok(p) => p.clone(),
             Err(_) => return,
@@ -2055,9 +2265,7 @@ fn start_audio(shared: Arc<Shared>) -> Result<cpal::Stream, String> {
         if playing != was_playing {
             was_playing = playing;
             if playing {
-                let ts = info.timestamp();
-                let latency = ts.playback.duration_since(ts.callback);
-                trace!("audio callback plays ({} frames per callback, heard {:?} later)", out.len() / channels.max(1), latency);
+                trace!("audio callback plays ({} frames per callback, heard {:?} later)", out.len() / channels.max(1), heard_in);
             }
         }
         if !playing && scrub.sounding(shared.scrubbing.load(Ordering::Relaxed)) {
@@ -2095,7 +2303,14 @@ fn start_audio(shared: Arc<Shared>) -> Result<cpal::Stream, String> {
         let mut gains: Vec<f32> = Vec::new();
         let mut next_eval = 0u64;
         let end = shared.end.load(Ordering::Relaxed);
-        let mut pos = shared.pos.load(Ordering::Relaxed);
+        // The first callback after a while without one (this stream just
+        // opened in place of one that stopped, or it was held up): the
+        // clock ran on by itself meanwhile, and the sound comes in where
+        // the picture is.
+        let mut pos = match shared.ran_on(uptime_us()) {
+            Some(on) => on as u64,
+            None => shared.pos.load(Ordering::Relaxed),
+        };
         let mut track_peak = vec![0.0f32; n_tracks];
         let mut track_sq = vec![0.0f64; n_tracks];
         let (mut m_peak, mut m_sq, mut count) = (0.0f32, 0.0f64, 0usize);
@@ -2170,7 +2385,7 @@ fn start_audio(shared: Arc<Shared>) -> Result<cpal::Stream, String> {
             frac -= whole;
         }
         shared.pos.store(pos, Ordering::Relaxed);
-        shared.moved_at_us.store((uptime() * 1e6) as u64, Ordering::Relaxed);
+        shared.moved_at_us.store(uptime_us() as u64, Ordering::Relaxed);
         shared.step_us.store((out.len() / channels.max(1)) as u64 * 1_000_000 / out_rate.max(1.0) as u64, Ordering::Relaxed);
 
         if count > 0 {
@@ -2181,35 +2396,7 @@ fn start_audio(shared: Arc<Shared>) -> Result<cpal::Stream, String> {
                 m.master_stereo = capture::mixer::Levels { peak: lr_peak, rms: [rms(lr_sq[0]), rms(lr_sq[1])] };
             }
         }
-    };
-    let muted = dev_muted();
-    // Recorded like any other app's sound (desktop capture leaves Vibe Clip
-    // out, see `capture::sources::own_sound`).
-    let mut recorded = capture::sources::own_sound::Playing::at(out_rate as u32);
-    let stream = device
-        .build_output_stream::<f32, _, _>(
-            config,
-            move |out: &mut [f32], info: &cpal::OutputCallbackInfo| {
-                mix(out, info);
-                let gain = f32::from_bits(listen.listen.load(Ordering::Relaxed));
-                if muted || gain == 0.0 {
-                    out.fill(0.0);
-                } else if gain < 1.0 {
-                    out.iter_mut().for_each(|x| *x *= gain);
-                }
-                // Silence needn't be handed over: a gap is silent.
-                if out.iter().any(|&x| x != 0.0) {
-                    let ts = info.timestamp();
-                    let delay = ts.playback.duration_since(ts.callback).as_secs_f64().min(0.5);
-                    recorded.push_frames(out, channels, delay);
-                }
-            },
-            |e| eprintln!("audio output error: {e}"),
-            None,
-        )
-        .map_err(|e| e.to_string())?;
-    stream.play().map_err(|e| e.to_string())?;
-    Ok(stream)
+    }
 }
 
 /// Whether the dev aid `name` (an environment variable) is set, read once.
@@ -2320,7 +2507,7 @@ mod tests {
     #[test]
     fn seeking_to_a_frame_lands_on_it() {
         for fps in [60.0, 107760.0 / 1799.0, 43128.0 / 719.0, 30000.0 / 1001.0, 144.0] {
-            let info = ClipInfo { duration: 120.0, fps, width: 2, height: 2, video_kbps: None, audio: Vec::new(), id: None, bt601: false };
+            let info = ClipInfo { duration: 120.0, fps, width: 2, height: 2, codec: media::VideoCodec::H264, video_kbps: None, audio: Vec::new(), id: None, bt601: false };
             for k in 0..(120.0 * fps) as u64 - 1 {
                 let t = info.snap(k as f64 / fps + 1e-9) + 1e-6;
                 let back = to_samples(t) as f64 / PREVIEW_RATE as f64;
@@ -2423,7 +2610,8 @@ mod tests {
 
     /// A player hushed into a curtain and handed straight back (switching
     /// back before the new screen's picture came up) is taken over with its
-    /// sound back: its clock moves, as a player handed over as it is does.
+    /// sound back: its output calls back again, as a player handed over as
+    /// it is does. (Its clock moves either way: [`Shared::ran_on`].)
     #[test]
     #[ignore = "needs a sound output"]
     fn a_curtain_handed_back_plays() {
@@ -2438,26 +2626,120 @@ mod tests {
         let ctx = egui::Context::default();
         let info = media::probe(&clip).unwrap();
         let pcm = Pcm::from_tracks(vec![tone(440.0, 3.0)]);
-        // What `update` does once the first frame is there: the sound starts.
-        let moves = |p: &Player| {
-            p.shared.playing.store(true, Ordering::Relaxed);
-            let t0 = p.time();
+        // Whether its sound output called back in the 0.4 s after.
+        let heard = |p: &Player| {
+            let before = p.shared.heard.at();
             std::thread::sleep(std::time::Duration::from_millis(400));
-            let moved = p.time() - t0;
-            p.shared.playing.store(false, Ordering::Relaxed);
-            moved
+            p.shared.heard.at() > before
         };
         let player = Player::new(&ctx, &clip, info.clone(), pcm.clone(), Vec::new());
         let (mut player, _, taken) = Player::handed_over(&ctx, &clip, &info, pcm.clone(), Vec::new(), Some(player));
         assert!(taken, "the same file is taken over");
-        let moved = moves(&player);
-        assert!(moved > 0.2, "handed over as it is, its clock moved {moved:.3} s in 0.4 s");
+        assert!(heard(&player), "handed over as it is, its sound output calls back");
         player.hush();
+        // Let go of on its own thread, at once.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!heard(&player), "hushed, its sound output was let go of");
         let (player, _, taken) = Player::handed_over(&ctx, &clip, &info, pcm, Vec::new(), Some(player));
         assert!(taken, "a curtain on the same file is taken over");
-        let moved = moves(&player);
-        assert!(moved > 0.2, "handed back from a curtain, its clock moved {moved:.3} s in 0.4 s");
+        assert!(heard(&player), "handed back from a curtain, its sound output calls back again");
         std::fs::remove_file(&clip).unwrap();
+    }
+
+    /// The clock ([`uptime`]) counts from its first use: wait until half a
+    /// second and more has gone, for tests that go back that far before now.
+    fn settled() {
+        while uptime() < 0.6 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// While the sound output calls back the clock moves with it; a late
+    /// callback holds it where the last one put it, a while; then it runs
+    /// on by itself, over the cuts it reaches, up to where it stops. (Its
+    /// device gone, the clock stood still: the picture stayed on the frame
+    /// play was pressed on.)
+    #[test]
+    fn the_clock_runs_on_without_callbacks() {
+        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
+        let per_us = PREVIEW_RATE as f64 / 1e6;
+        let t0 = 1e9;
+        shared.pos.store(48_000, Ordering::Relaxed);
+        shared.step_us.store(10_000, Ordering::Relaxed);
+        shared.moved_at_us.store(t0 as u64, Ordering::Relaxed);
+        assert_eq!(shared.at(t0 + 1e6), 48_000.0, "paused, it's where it is");
+        shared.playing.store(true, Ordering::Relaxed);
+        // Between callbacks: from a step behind, on.
+        assert_eq!(shared.at(t0), 48_000.0 - 10_000.0 * per_us);
+        assert_eq!(shared.at(t0 + 5_000.0), 48_000.0 - 5_000.0 * per_us);
+        // The next callback late: held.
+        assert_eq!(shared.at(t0 + 10_000.0), 48_000.0);
+        assert_eq!(shared.at(t0 + 60_000.0), 48_000.0);
+        // None for longer: on by itself, from there.
+        let on = |us: f64| shared.at(t0 + 60_000.0 + us);
+        assert!((on(500_000.0) - 72_000.0).abs() < 1e-6, "{}", on(500_000.0));
+        // Over a cut, as playing does.
+        *shared.skips.lock().unwrap() = vec![Skip { from: 60_000, to: 96_000, fade: 0 }];
+        assert!((on(500_000.0) - 108_000.0).abs() < 1e-6, "{}", on(500_000.0));
+        // Up to where it stops.
+        shared.end.store(100_000, Ordering::Relaxed);
+        assert_eq!(on(500_000.0), 100_000.0);
+        // At half speed, half as far.
+        shared.skips.lock().unwrap().clear();
+        shared.end.store(u64::MAX, Ordering::Relaxed);
+        shared.speed.store(0.5f32.to_bits(), Ordering::Relaxed);
+        assert!((on(500_000.0) - 60_000.0).abs() < 1e-6, "{}", on(500_000.0));
+    }
+
+    /// Run on by itself past where it stops, it has stopped there; started
+    /// again a minute later, it starts where it is, not a minute on.
+    #[test]
+    fn running_on_stops_where_playing_stops() {
+        settled();
+        let shared = shared_for(Pcm::from_tracks(Vec::new()), Vec::new());
+        shared.end.store(48_000, Ordering::Relaxed);
+        shared.set_pos(24_000);
+        shared.start();
+        let now = uptime_us();
+        assert!(shared.playing_at(now));
+        // No callback in the 2 s since.
+        assert!(!shared.playing_at(now + 2e6), "ran on past its end: stopped");
+        assert_eq!(shared.pos.load(Ordering::Relaxed), 48_000);
+        assert_eq!(shared.now(), 1.0);
+        shared.end.store(u64::MAX, Ordering::Relaxed);
+        shared.start();
+        assert!((shared.now() - 1.0).abs() < 1e-9, "started at {}", shared.now());
+    }
+
+    /// The first callback after none for a while (a stream opened in place
+    /// of one that stopped, or one held up) plays from where the picture
+    /// went meanwhile, not from where the last callback left off.
+    #[test]
+    fn the_sound_comes_back_in_where_the_picture_is() {
+        settled();
+        let tracks = vec![TrackEdit { index: 0, gain: 1.0, muted: false, points: Vec::new() }];
+        let shared = shared_for(Pcm::from_tracks(vec![tone(440.0, 10.0)]), tracks);
+        let mut mix = mixer(shared.clone(), 48_000.0, 2);
+        let mut out = vec![0.0f32; 960];
+        let per_us = PREVIEW_RATE as f64 / 1e6;
+        shared.set_pos(48_000);
+        shared.start();
+        mix(&mut out, std::time::Duration::ZERO);
+        // (More only if this test was held up over 60 ms just then.)
+        assert!(shared.pos.load(Ordering::Relaxed) >= 48_480, "a callback of 480 frames");
+        assert!(out.iter().any(|&x| x != 0.0), "it plays");
+        // No callback for half a second: the clock ran on from where the
+        // last left it, once it had waited a step and the hold (60 ms).
+        let pos = shared.pos.load(Ordering::Relaxed) as f64;
+        let last = uptime_us() - 500_000.0;
+        shared.moved_at_us.store(last as u64, Ordering::Relaxed);
+        let t1 = uptime_us();
+        let picture = shared.at(t1);
+        assert!((picture - (pos + (t1 - last - 60_000.0) * per_us)).abs() < 1.0, "the clock ran on to {picture}, from {pos}");
+        mix(&mut out, std::time::Duration::ZERO);
+        let t2 = uptime_us();
+        let came_in = shared.pos.load(Ordering::Relaxed) as f64 - 480.0;
+        assert!(came_in >= picture - 1.0 && came_in <= picture + (t2 - t1) * per_us + 1.0, "the sound came in at {came_in}, the picture was at {picture}");
     }
 
     /// Noise (like game sound: no two slices alike), stereo, at the source rate.

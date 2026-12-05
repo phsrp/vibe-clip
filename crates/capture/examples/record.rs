@@ -4,8 +4,8 @@
 //! sources), `app:<bundle id or exe>`. Append `@mix`, `@track` to limit where it
 //! goes (default both). Env: REPLAY=1, SECS=n, EXT=mov, HEIGHT=n (0 = native),
 //! FPS=n, BLEND=n (looks per frame), SOFT=1 (blended softly), SHAPE=16:9[:fill|fit|stretch] (fill unless said), SOFTWARE=1, LIST=1 (list the inputs), SWITCH_MIC=<device> (the first source, a mic, switches to it halfway), SCREEN=<id>, METHOD=dupl|wgc (how the screen is captured, Windows), WEBCAM=<id|1>, WEBCAM_FORMAT=WxH, APP=<exe>[,<exe>…] (record those apps' windows,
-//! following focus), HOOK=0 (never the game capture hook), ALLOW=<exe>[,…]
-//! (games with anti-cheat it may be used on), VIBECLIP_FORCE_HOOK=<exe>[,…] (always, for testing).
+//! following focus), HOOK=0 (never the game capture hook), VIBECLIP_FORCE_HOOK=<exe>[,…]
+//! (always, for testing).
 use capture::sources::{AudioSource, SourceKind};
 use capture::{EncodeSettings, Mode, mixer::LiveAudio};
 
@@ -72,15 +72,18 @@ default: {:?}", d.inputs.iter().map(|i| &i.name).collect::<Vec<_>>(), d.default_
         blend_shape: if env("SOFT").is_some_and(|v| v == "1") { capture::BlendShape::Soft } else { capture::BlendShape::Even },
         video_bitrate_kbps: 12000,
         size,
-        use_hardware: env("SOFTWARE").is_none(),
+        codec: if env("CODEC").as_deref() == Some("av1") { capture::VideoCodec::Av1 } else { capture::VideoCodec::H264 },
+        encoder: match env("ENCODER").as_deref() {
+            Some("hw") => capture::EncoderMode::HardwareOnly,
+            Some("sw") => capture::EncoderMode::Software,
+            Some("auto") => capture::EncoderMode::Auto,
+            _ if env("SOFTWARE").is_some() => capture::EncoderMode::Software,
+            _ => capture::EncoderMode::Auto,
+        },
         replay_seconds: 5,
         video: {
-            // HOOK=0: never the game capture hook. ALLOW=<exe>[,…]: games
-            // with anti-cheat it may be used on.
-            let hook = capture::GameHook {
-                auto: env("HOOK").is_none_or(|v| v != "0"),
-                allowed: env("ALLOW").map(|a| a.split(',').map(str::to_owned).collect()).unwrap_or_default(),
-            };
+            // HOOK=0: never the game capture hook.
+            let hook = capture::GameHook { auto: env("HOOK").is_none_or(|v| v != "0") };
             match env("APP") {
                 Some(ids) => capture::VideoSource::Apps {
                     ids: ids.split(',').map(str::to_owned).collect(),
@@ -136,7 +139,7 @@ default: {:?}", d.inputs.iter().map(|i| &i.name).collect::<Vec<_>>(), d.default_
     // The webcam over the screen, or under it (SCREEN_FRONT=1).
     settings.layers = capture::layers::with_webcam(settings.webcam.as_ref(), settings.screen.lock().unwrap().in_front);
     rec.start(mode, &settings)?;
-    let secs: u64 = std::env::var("SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(4);
+    let secs: u64 = env("DURATION").or_else(|| env("SECS")).and_then(|s| s.parse().ok()).unwrap_or(4);
     for tick in 0..secs * 2 {
         // SWITCH_MIC=<device>: the first source (a mic) switches to it halfway.
         if tick == secs

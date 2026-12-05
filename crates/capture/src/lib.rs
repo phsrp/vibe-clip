@@ -14,6 +14,7 @@ mod aac;
 pub mod audio;
 #[cfg(target_os = "macos")]
 mod avwriter;
+pub mod av1;
 pub mod colours;
 pub mod h264;
 pub mod mixer;
@@ -30,6 +31,9 @@ mod mp4file;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod mp4mux;
 pub mod output;
+/// A sound output that stays open on the default device through device
+/// changes (the app's player; "Listen" outside Linux).
+pub mod sound_output;
 pub mod layers;
 pub mod preview;
 pub mod webcam;
@@ -38,6 +42,7 @@ mod shutter;
 pub mod export;
 mod steady;
 pub mod stores;
+mod rtmp;
 pub mod stream;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 mod outputs;
@@ -104,7 +109,7 @@ impl Recorder for Unsupported {
     fn start(&mut self, _: Mode, _: &EncodeSettings) -> anyhow::Result<()> {
         anyhow::bail!("recording isn't available on this platform yet")
     }
-    fn save_clip(&mut self, _: &Path) -> anyhow::Result<PendingClip> {
+    fn save_clip_of(&mut self, _: &Path, _: Option<u32>) -> anyhow::Result<PendingClip> {
         anyhow::bail!("recording isn't available on this platform yet")
     }
     fn stop(&mut self, _: Mode, _: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
@@ -115,10 +120,124 @@ impl Recorder for Unsupported {
     }
 }
 
-/// The largest side the H.264 hardware encoders take: VideoToolbox refuses
-/// anything wider or taller than 4096 (error -12903; measured with
-/// `examples/vt_limits`), as do NVENC, AMF, Quick Sync and VA-API for H.264.
+/// The graphics card's encoder for H.264 refuses anything wider or taller
+/// than 4096 (error -12903; measured with `examples/vt_limits`), as do NVENC,
+/// AMF, Quick Sync and VA-API for H.264.
 pub const MAX_SIDE: u32 = 4096;
+
+/// The video codec used for capture and replay clips. Live streaming (`Mode::Stream`)
+/// always encodes H.264 independently because RTMP/FLV does not support AV1 across
+/// mainstream targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Av1,
+}
+
+impl VideoCodec {
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Av1 => "AV1",
+        }
+    }
+
+    /// The bitrate `to` needs for the detail `kbps` gives this codec:
+    /// Balanced is 0.12 bits a pixel a frame for H.264, 0.075 for AV1.
+    pub fn equivalent_kbps(self, kbps: u32, to: VideoCodec) -> u32 {
+        let bpp = |c: VideoCodec| match c {
+            VideoCodec::H264 => 0.12,
+            VideoCodec::Av1 => 0.075,
+        };
+        ((kbps as f64 * bpp(to) / bpp(self)).round() as u32).max(1)
+    }
+}
+
+/// Which kind of encoder to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EncoderMode {
+    /// Try hardware first; fall back to software if hardware fails or isn't present.
+    #[default]
+    Auto,
+    /// Require hardware; fail cleanly instead of silently dropping to software.
+    HardwareOnly,
+    /// Force software encoder.
+    Software,
+}
+
+/// Hardware and software AV1 encoding availability on this machine, probed without
+/// opening a full capture session (cached on first call).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Av1Support {
+    /// A hardware AV1 encoder exists (MFT on Windows; NVENC/VA-API on Linux).
+    pub hardware: bool,
+    /// A software AV1 encoder exists (`ffmpeg` with `libsvtav1`).
+    pub software: bool,
+}
+
+impl Av1Support {
+    pub fn any(self) -> bool {
+        self.hardware || self.software
+    }
+}
+
+/// Whether recordings and replay clips can be AV1 ([`EncodeSettings::codec`]):
+/// on Windows and Linux, with the graphics card's encoder or else SVT-AV1 on
+/// the CPU. Not yet on macOS: VideoToolbox has no AV1 encoder, and SVT-AV1
+/// isn't wired to its capture. (Exports can be AV1 wherever ffmpeg makes it.)
+pub const AV1_RECORDING: bool = cfg!(any(target_os = "windows", target_os = "linux"));
+
+static AV1_SUPPORT: std::sync::OnceLock<Av1Support> = std::sync::OnceLock::new();
+
+/// Probe hardware and software AV1 encoding availability on this machine:
+/// trial encodes the first time (a moment, so off the UI thread), then kept.
+pub fn av1_support() -> Av1Support {
+    *AV1_SUPPORT.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            win::av1_support()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::av1_support()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Av1Support::default()
+        }
+    })
+}
+
+/// [`av1_support`] once it's been found out, for a window, which never waits
+/// for the probe: `None` until then. Where AV1 isn't recorded at all
+/// ([`AV1_RECORDING`]), known at once.
+pub fn av1_support_now() -> Option<Av1Support> {
+    if !AV1_RECORDING {
+        return Some(Av1Support::default());
+    }
+    AV1_SUPPORT.get().copied()
+}
+
+/// Whether in-process AV1 decoding is available on this platform/machine.
+pub fn av1_decode_available() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win::av1_decode_available()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::av1_decode_available()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        mac::av1_decode_available()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
 
 /// The recording's size for a source `w`×`h`: its short side downscaled to
 /// `short_side` if that's smaller (1080 makes a 16:9 picture 1920×1080 and
@@ -623,23 +742,79 @@ pub enum VideoSource {
 }
 
 /// When a game is recorded through the game capture hook (Windows) instead
-/// of Windows' own capture (whether recording games and apps or the screen), which can't see some games (exclusive fullscreen
+/// of Windows' own capture (whether recording games and apps, the screen, or
+/// a Window source's window), which can't see some games (exclusive fullscreen
 /// OpenGL records one frozen frame) and loses the cursor in others. The hook
-/// is OBS Studio's, loaded into the game; it's never used on a game with
-/// anti-cheat unless it's in `allowed`.
+/// is OBS Studio's own, loaded into the game the way OBS loads it, which is
+/// what anti-cheat software knows and lets in. It's never used on a game
+/// that doesn't allow it, nor on one it can't get into: one that runs as
+/// administrator while Vibe Clip doesn't, keeps other programs out of its
+/// process, or kept the hook out each time it was tried (see
+/// [`HookBlocked`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameHook {
     /// Where it's needed: games known to need it, and games that turn out to
-    /// be exclusive fullscreen. Never on a game with anti-cheat.
+    /// be exclusive fullscreen. Off: Windows' capture only, the display as
+    /// it's shown (overlays drawn by other apps included).
     pub auto: bool,
-    /// Games with anti-cheat (by executable name) it may be used on anyway,
-    /// where they need it: the user accepted the risk.
-    pub allowed: Vec<String>,
 }
 
 impl Default for GameHook {
     fn default() -> Self {
-        Self { auto: true, allowed: Vec::new() }
+        Self { auto: true }
+    }
+}
+
+/// What game capture is doing for the game it follows (Windows), to say
+/// beside its switch: recording it, or why it can't where it's needed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GameCaptureNow {
+    /// The game, as its program calls itself ("osu!").
+    pub game: String,
+    /// `None`: it's recorded through game capture now. Else why game
+    /// capture can't record it, though the game needs it (it's known to, or
+    /// the display can't see it).
+    pub blocked: Option<HookBlocked>,
+}
+
+/// Why game capture can't be used on a game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HookBlocked {
+    /// The game doesn't allow it: Counter-Strike 2 (its Trusted Mode can
+    /// disconnect you from the match for it), Roblox, Destiny 2.
+    NotAllowed,
+    /// It runs as administrator, and Vibe Clip doesn't.
+    Administrator,
+    /// It keeps other programs out of its process, or kept the hook out each
+    /// time it was tried: anti-cheat, by its name where it can be told.
+    KeptOut { anticheat: Option<String> },
+}
+
+/// What game capture is doing now (see [`GameCaptureNow`]): `None` while
+/// nothing is captured, or while no game that needs it is followed.
+pub fn game_capture_now() -> Option<GameCaptureNow> {
+    #[cfg(target_os = "windows")]
+    {
+        win::game_capture_now()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// What game capture is doing in a Window source's window of `app` (by
+/// executable, see [`layers::LayerSource::Window`]): `None` while no such
+/// window is captured, or while its game doesn't need game capture.
+pub fn window_game_capture_now(app: &str) -> Option<GameCaptureNow> {
+    #[cfg(target_os = "windows")]
+    {
+        win::window_game_capture_now(app)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        None
     }
 }
 
@@ -764,25 +939,6 @@ pub fn game_hook_available() -> bool {
     }
 }
 
-/// The running apps with a window that use anti-cheat (as far as can be
-/// told), and which ("BattlEye").
-pub fn running_anticheat_apps() -> Vec<(Device, String)> {
-    #[cfg(target_os = "windows")]
-    {
-        list_windowed_apps()
-            .into_iter()
-            .filter_map(|app| {
-                let ac = win::anticheat::anticheat(&win::system::running_app_path(&app.id)?)?;
-                Some((app, ac))
-            })
-            .collect()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Vec::new()
-    }
-}
-
 /// A still picture shown instead of an app (see [`EncodeSettings::away_screen`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StillImage {
@@ -832,6 +988,30 @@ pub fn list_windowed_apps() -> Vec<Device> {
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
         Vec::new()
+    }
+}
+
+/// Whether a window layer's app's sound ([`list_windowed_apps`]'s id) can
+/// be recorded as an app source ([`sources::SourceKind::App`], the same id).
+/// On Windows both are its executable, and on Linux its program's file name
+/// (PipeWire's streams are matched to it by their process, else the name
+/// they give). On macOS only an app with a bundle: a program run from a
+/// folder has no bundle id for its sound to be found by. Quick, but it
+/// asks the system on macOS: remember the answer.
+pub fn window_sound(app: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac::windows::is_bundle_id(app)
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let _ = app;
+        true
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = app;
+        false
     }
 }
 
@@ -1184,7 +1364,7 @@ pub struct Devices {
 /// pictures that came up meanwhile were too late for their frames (one
 /// repeated, the next skipped). A terminal holds a writer for as long as text
 /// in it is selected.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub(crate) fn log_later(line: String) {
     static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<String>>> = std::sync::OnceLock::new();
     let writer = WRITER.get_or_init(|| {
@@ -1216,18 +1396,39 @@ macro_rules! eprintln_later {
 pub(crate) use eprintln_later;
 
 /// One second of the running capture: frames handed to the video encoder
-/// and frames skipped, and (frame blending) the screen's new pictures and
-/// those that missed their frame.
-#[derive(Clone, Copy)]
+/// and frames skipped, and (frame blending) each blended source's new
+/// pictures and those that missed their frame.
+#[derive(Clone, Default)]
 struct Second {
     encoded: u32,
     skipped: u32,
+    /// Each source blended, by its layer's id ([`Layer::id`]; 0 is the
+    /// recording's own capture), once it's been counted.
+    sources: Vec<SourceSecond>,
+}
+
+/// One blended source's second ([`Second::sources`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SourceSecond {
+    id: u64,
     pictures: u32,
     missed: u32,
 }
 
 impl Second {
-    const NONE: Self = Self { encoded: 0, skipped: 0, pictures: 0, missed: 0 };
+    const NONE: Self = Self { encoded: 0, skipped: 0, sources: Vec::new() };
+
+    /// Source `id`'s counts (none yet, it's counted from here).
+    fn source(&mut self, id: u64) -> &mut SourceSecond {
+        let at = match self.sources.iter().position(|s| s.id == id) {
+            Some(at) => at,
+            None => {
+                self.sources.push(SourceSecond { id, pictures: 0, missed: 0 });
+                self.sources.len() - 1
+            }
+        };
+        &mut self.sources[at]
+    }
 }
 
 /// The running capture's second under way and the whole one before it, as
@@ -1239,6 +1440,11 @@ struct History {
     /// blend; none before the pacer begins).
     fps: u32,
     looks: u32,
+    /// How many sources the looks are at (the recording's own capture and
+    /// each Display and Window source that shows), and which one's pictures
+    /// are told (its layer's id): see [`blend_sources`].
+    sources: u32,
+    told: u64,
     /// The second under way (counted from the start) and its counts.
     at: u64,
     now: Second,
@@ -1247,7 +1453,13 @@ struct History {
 }
 
 impl History {
-    const NONE: Self = Self { started: None, fps: 0, looks: 0, at: 0, now: Second::NONE, last: None };
+    const NONE: Self = Self { started: None, fps: 0, looks: 0, sources: 1, told: 0, at: 0, now: Second::NONE, last: None };
+
+    /// See [`blend_sources`].
+    fn set_sources(&mut self, count: usize, told: u64) {
+        self.sources = count.clamp(1, u32::MAX as usize) as u32;
+        self.told = told;
+    }
 
     /// The second under way: once another begins, the one before is whole
     /// (a quiet one when seconds went by with nothing counted). None between
@@ -1255,8 +1467,9 @@ impl History {
     fn now(&mut self) -> Option<&mut Second> {
         let at = self.started?.elapsed().as_secs();
         if at > self.at {
-            self.last = Some(if at == self.at + 1 { self.now } else { Second::NONE });
-            (self.at, self.now) = (at, Second::NONE);
+            let now = std::mem::take(&mut self.now);
+            self.last = Some(if at == self.at + 1 { now } else { Second::NONE });
+            self.at = at;
         }
         Some(&mut self.now)
     }
@@ -1296,15 +1509,42 @@ pub(crate) fn count_skipped(n: u64) {
     count(|s| s.skipped = s.skipped.saturating_add(n.min(u32::MAX as u64) as u32));
 }
 
-/// Frame blending got one of the screen's pictures.
+/// Frame blending got one of the screen's pictures (the recording's own
+/// capture's).
+#[cfg_attr(any(target_os = "windows", target_os = "macos"), allow(dead_code))]
 pub(crate) fn count_picture() {
-    count(|s| s.pictures += 1);
+    count_picture_of(0);
 }
 
-/// `n` of the screen's pictures missed their frame: one came too late for it,
-/// or was let go of waiting while frame blending fell behind.
+/// Frame blending got one of source `id`'s pictures (its layer's id; 0 is
+/// the recording's own capture).
+pub(crate) fn count_picture_of(id: u64) {
+    count(|s| s.source(id).pictures += 1);
+}
+
+/// `n` of the screen's pictures (the recording's own capture's) missed their
+/// frame: one came too late for it, or was let go of waiting while frame
+/// blending fell behind.
 pub(crate) fn count_missed(n: u64) {
-    count(|s| s.missed = s.missed.saturating_add(n.min(u32::MAX as u64) as u32));
+    count_missed_of(0, n);
+}
+
+/// `n` of source `id`'s pictures missed their frame (see [`count_missed`]).
+pub(crate) fn count_missed_of(id: u64, n: u64) {
+    count(|s| {
+        let c = s.source(id);
+        c.missed = c.missed.saturating_add(n.min(u32::MAX as u64) as u32);
+    });
+}
+
+/// The looks are at `count` sources from now on (the recording's own
+/// capture and each Display and Window source that shows, each blended on
+/// its own), and source `told`'s pictures are told (its layer's id: see
+/// [`BlendHealth::told`]): said again after [`blending`], which starts from
+/// one, the recording's own capture.
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", target_os = "linux")), allow(dead_code))]
+pub(crate) fn blend_sources(count: usize, told: u64) {
+    HISTORY.lock().unwrap().set_sources(count, told);
 }
 
 /// How the running capture keeps up ([`health`]).
@@ -1333,6 +1573,15 @@ pub struct BlendHealth {
     /// Looks at the screen a second, and per frame.
     pub rate: u32,
     pub looks: u32,
+    /// The sources each look is at, each blended on its own: the
+    /// recording's own capture and each Display and Window source that
+    /// shows (where they're blended: [`BLEND_EVERY_SOURCE`]).
+    pub sources: u32,
+    /// The source whose pictures [`BlendSecond::pictures`] counts, by its
+    /// layer's id ([`Layer::id`]): the recording's own capture (0) while the
+    /// scene shows it, else the one that shows the most pictures. (Each
+    /// source's looks are kept halfway between its own pictures.)
+    pub told: u64,
     /// Its last whole second (none until one has gone by).
     pub last_second: Option<BlendSecond>,
 }
@@ -1343,14 +1592,24 @@ pub struct BlendSecond {
     /// Looks blended into the frames that went to the video: every look,
     /// whether or not the screen had changed for it, but a skipped frame's.
     pub blended: u32,
-    /// The screen's new pictures: it only shows one when something on it
-    /// changes (as often as the game draws, or the display refreshes), and
-    /// each look takes the newest one up.
+    /// The new pictures of the source told ([`BlendHealth::told`]): it
+    /// only shows one when something on it changes (as often as the game
+    /// draws, or the display refreshes), and each look takes the newest one
+    /// up.
     pub pictures: u32,
     /// Pictures that missed their frame (came too late for it, or were let go
-    /// of waiting): those frames reused the picture before.
+    /// of waiting): those frames reused the picture before. The most of any
+    /// one source's, and which source that was (`missed_by`, its layer's id).
     pub missed: u32,
+    pub missed_by: u64,
 }
+
+/// Whether a Display or Window source is blended (and timed) with the
+/// recording's own capture, each on its own ([`LayerSource::frame_blended`]):
+/// on Windows and macOS, and on Linux wherever frame blending is
+/// ([`frame_blending`]). Elsewhere only the recording's own capture is, and
+/// the other sources show their newest picture each frame.
+pub const BLEND_EVERY_SOURCE: bool = cfg!(any(target_os = "windows", target_os = "macos", target_os = "linux"));
 
 /// How the running capture keeps up: its last whole second, counted each
 /// second from its start, as a frame rate counter would. None before a
@@ -1363,20 +1622,29 @@ impl History {
     /// [`health`] of this history.
     fn summary(&mut self) -> Option<CaptureHealth> {
         self.now()?;
-        let last_second = self.last.map(|s| LastSecond { encoded: s.encoded, skipped: s.skipped });
-        let (fps, looks) = (self.fps, self.looks);
+        let last_second = self.last.as_ref().map(|s| LastSecond { encoded: s.encoded, skipped: s.skipped });
+        let (fps, looks, told) = (self.fps, self.looks, self.told);
         let blend = (looks > 1).then(|| BlendHealth {
             rate: fps.saturating_mul(looks),
             looks,
-            last_second: self.last.map(|s| BlendSecond {
-                // Every frame made blends all its looks; a skipped one's go
-                // with it. Told by the frames skipped, not those made: the
-                // pacer makes exactly `fps` a second on its own clock, but a
-                // second here can catch one more or one fewer of them as
-                // they're finished. None made or skipped: it was held up.
-                blended: if s.encoded + s.skipped == 0 { 0 } else { fps.saturating_sub(s.skipped).saturating_mul(looks) },
-                pictures: s.pictures,
-                missed: s.missed,
+            sources: self.sources.max(1),
+            told,
+            last_second: self.last.as_ref().map(|s| {
+                // The source that missed the most; of those missing as
+                // many, the first counted.
+                let worst = s.sources.iter().filter(|c| c.missed > 0).fold(None::<&SourceSecond>, |w, c| if w.is_some_and(|w| w.missed >= c.missed) { w } else { Some(c) });
+                BlendSecond {
+                    // Every frame made blends all its looks; a skipped one's
+                    // go with it. Told by the frames skipped, not those
+                    // made: the pacer makes exactly `fps` a second on its
+                    // own clock, but a second here can catch one more or one
+                    // fewer of them as they're finished. None made or
+                    // skipped: it was held up.
+                    blended: if s.encoded + s.skipped == 0 { 0 } else { fps.saturating_sub(s.skipped).saturating_mul(looks) },
+                    pictures: s.sources.iter().find(|c| c.id == told).map_or(0, |c| c.pictures),
+                    missed: worst.map_or(0, |c| c.missed),
+                    missed_by: worst.map_or(0, |c| c.id),
+                }
             }),
         });
         Some(CaptureHealth { last_second, blend })
@@ -1394,6 +1662,12 @@ mod health_tests {
         History { started: Some(Instant::now() - Duration::from_millis(ms)), fps: 60, looks: 9, ..History::NONE }
     }
 
+    /// A second of `encoded` frames made and `skipped`, and each source's
+    /// (its id) new pictures and missed ones.
+    fn second(encoded: u32, skipped: u32, sources: &[(u64, u32, u32)]) -> Second {
+        Second { encoded, skipped, sources: sources.iter().map(|&(id, pictures, missed)| SourceSecond { id, pictures, missed }).collect() }
+    }
+
     /// Counts go to the second they happened in: the last whole second's are
     /// as they were, not the one under way's.
     #[test]
@@ -1402,13 +1676,13 @@ mod health_tests {
         let s = h.summary().unwrap();
         assert_eq!((s.last_second, s.blend.map(|b| (b.rate, b.looks, b.last_second))), (None, Some((540, 9, None))), "no whole second yet");
         // Second 0: 57 frames made and 3 skipped, 500 new pictures, 2 of them too late.
-        *h.now().unwrap() = Second { encoded: 57, skipped: 3, pictures: 500, missed: 2 };
+        *h.now().unwrap() = second(57, 3, &[(0, 500, 2)]);
         // Half a second into second 1: 40 pictures so far.
         h.started = Some(Instant::now() - Duration::from_millis(1500));
-        h.now().unwrap().pictures = 40;
+        h.now().unwrap().source(0).pictures = 40;
         let s = h.summary().unwrap();
         assert_eq!(s.last_second, Some(LastSecond { encoded: 57, skipped: 3 }));
-        assert_eq!(s.blend.unwrap().last_second, Some(BlendSecond { blended: 57 * 9, pictures: 500, missed: 2 }), "a skipped frame's looks aren't blended");
+        assert_eq!(s.blend.unwrap().last_second, Some(BlendSecond { blended: 57 * 9, pictures: 500, missed: 2, missed_by: 0 }), "a skipped frame's looks aren't blended");
     }
 
     /// Every look of a frame made is blended, whether or not the screen
@@ -1418,11 +1692,32 @@ mod health_tests {
     #[test]
     fn every_look_counts() {
         let mut h = began(1500);
-        (h.at, h.last) = (1, Some(Second { encoded: 60, ..Second::NONE }));
-        assert_eq!(h.summary().unwrap().blend.unwrap().last_second, Some(BlendSecond { blended: 540, pictures: 0, missed: 0 }));
+        (h.at, h.last) = (1, Some(second(60, 0, &[])));
+        assert_eq!(h.summary().unwrap().blend.unwrap().last_second, Some(BlendSecond { blended: 540, pictures: 0, missed: 0, missed_by: 0 }));
         // Catching up after falling behind: more than a second's frames skipped at once.
-        h.last = Some(Second { skipped: 75, ..Second::NONE });
+        h.last = Some(second(0, 75, &[]));
         assert_eq!(h.summary().unwrap().blend.unwrap().last_second.map(|b| b.blended), Some(0));
+    }
+
+    /// With other sources blended too, the pictures said are those of the
+    /// source told, and the pictures missed the most any one source missed,
+    /// with which source that was.
+    #[test]
+    fn each_source_counts_on_its_own() {
+        let mut h = began(1500);
+        let display = 2 << 32 | 7;
+        let window = 2 << 32 | 9;
+        (h.at, h.last) = (1, Some(second(60, 0, &[(0, 520, 1), (display, 240, 6), (window, 30, 6)])));
+        h.set_sources(3, 0);
+        let b = h.summary().unwrap().blend.unwrap();
+        assert_eq!(b.sources, 3);
+        assert_eq!(b.last_second, Some(BlendSecond { blended: 540, pictures: 520, missed: 6, missed_by: display }), "the first of those missing as many");
+        // The scene doesn't show the recording's own capture: the
+        // display's pictures are told; nothing missed.
+        h.last = Some(second(60, 0, &[(0, 520, 0), (display, 240, 0)]));
+        h.set_sources(2, display);
+        let b = h.summary().unwrap().blend.unwrap();
+        assert_eq!((b.told, b.last_second.map(|s| (s.pictures, s.missed, s.missed_by))), (display, Some((240, 0, 0))));
     }
 
     /// Seconds with nothing counted still go by: the last whole second is a
@@ -1430,7 +1725,7 @@ mod health_tests {
     #[test]
     fn quiet_seconds_go_by() {
         let mut h = began(0);
-        *h.now().unwrap() = Second { encoded: 60, skipped: 0, pictures: 500, missed: 5 };
+        *h.now().unwrap() = second(60, 0, &[(0, 500, 5)]);
         // Ten seconds later, nothing more counted: the pacer was held up.
         h.started = Some(Instant::now() - Duration::from_secs(10));
         let s = h.summary().unwrap();
@@ -1483,9 +1778,10 @@ pub struct EncodeSettings {
     pub video_bitrate_kbps: u32,
     /// The size to record at.
     pub size: VideoSize,
-    /// Use a hardware encoder (VideoToolbox, or the GPU's Media Foundation
-    /// encoder on Windows) vs. software.
-    pub use_hardware: bool,
+    /// Video codec to encode recordings and replay clips with.
+    pub codec: VideoCodec,
+    /// Whether to use hardware, require hardware, or force software encoding.
+    pub encoder: EncoderMode,
     pub replay_seconds: u32,
     /// What the video shows.
     pub video: VideoSource,
@@ -1561,7 +1857,14 @@ pub trait Recorder {
     /// game's folder in the library, say). Its moment is taken right away; the
     /// returned [`PendingClip`] finishes writing it, which can take a while — so
     /// another can be saved meanwhile.
-    fn save_clip(&mut self, dir: &Path) -> anyhow::Result<PendingClip>;
+    fn save_clip(&mut self, dir: &Path) -> anyhow::Result<PendingClip> {
+        self.save_clip_of(dir, None)
+    }
+
+    /// As [`Self::save_clip`], of the last `seconds` (a Save clip shortcut
+    /// with a length of its own): all that's kept when that's less, or for
+    /// `None`. Cut at the keyframe nearest that far back, as a whole clip is.
+    fn save_clip_of(&mut self, dir: &Path, seconds: Option<u32>) -> anyhow::Result<PendingClip>;
 
     /// Stop `mode`; the capture stops with the last one. Stopping `Record`
     /// returns the finished file, moved into `dir` if given (it's written in
@@ -1608,10 +1911,13 @@ pub trait Recorder {
     }
 
     /// Capture these audio sources from now on, without restarting (see
-    /// [`SOURCES_WHILE_CAPTURING`]). The file's tracks stay as they started:
-    /// a source added goes into the mix at once, and into the rest track if
-    /// there's one, having no track of its own (but the one it had at the
-    /// start, if it's added back). One taken out goes silent in its tracks.
+    /// [`SOURCES_WHILE_CAPTURING`]). A source added goes into the mix at
+    /// once. One with a track of its own gets one, started then (or the one
+    /// it had, if it's added back): clips saved from then on have it, each
+    /// clip having the tracks with sound in it (`writer`). A recording's
+    /// tracks stay as they started: there it's in the rest track, if
+    /// there's one, until the capture starts again. One taken out goes
+    /// silent in its tracks.
     /// A microphone given another device switches to it (as
     /// [`Self::set_mic`]). Anything else about a source waits for the next
     /// start. Returns whether it was applied.

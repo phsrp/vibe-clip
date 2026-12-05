@@ -38,8 +38,11 @@ pub enum LayerSource {
     Display { id: String, placement: ScreenPlacement },
     /// One app's window (its main one, by executable: `list_windowed_apps`),
     /// its inside without the title bar and borders, placed as a display is.
-    /// While it isn't open, nothing; minimized, its last picture.
-    Window { app: String, placement: ScreenPlacement },
+    /// While it isn't open, nothing; minimized, its last picture. A game in
+    /// it that needs the game capture hook is recorded through it, as `hook`
+    /// says (Windows; see [`crate::GameHook`]), and changing `hook` applies
+    /// at once.
+    Window { app: String, placement: ScreenPlacement, hook: crate::GameHook },
     /// A picture (an image file, words drawn by the app), blended over
     /// what's under it by its alpha, placed as a display is.
     Picture { picture: Picture, placement: ScreenPlacement },
@@ -166,6 +169,22 @@ impl LayerSource {
     /// covering its place.
     pub fn blended(&self) -> bool {
         matches!(self, LayerSource::Picture { .. } | LayerSource::Colour { .. } | LayerSource::Browser { .. } | LayerSource::Animation { .. })
+    }
+
+    /// Whether it's frame blended and timed as the recording's own capture
+    /// is, on its own (where it is: [`crate::BLEND_EVERY_SOURCE`]): a
+    /// display or a window, whose pictures come as fast as what's on it
+    /// changes, up to the display's refresh. Always, while frame blending's
+    /// on: there's no switch, as the work follows the pictures it shows (a
+    /// still one costs a copy now and then).
+    ///
+    /// Never a webcam, a video file, a web page or an animated picture:
+    /// their pictures come at their own pace, at or below the frame rate,
+    /// so blending would only mix neighbouring ones (a 30 fps webcam's
+    /// every other frame a mix of two of its pictures). Pictures, words and
+    /// colours never change.
+    pub fn frame_blended(&self) -> bool {
+        matches!(self, LayerSource::Display { .. } | LayerSource::Window { .. })
     }
 }
 
