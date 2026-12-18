@@ -437,6 +437,67 @@ impl App {
         }
     }
 
+    /// The clips shown (this view, kind and search) that were never edited.
+    fn unedited_shown(&self) -> impl Iterator<Item = &crate::clips::Clip> {
+        self.shown.clips.iter().filter_map(|&i| self.clips.get(i)).filter(|c| c.unedited())
+    }
+
+    /// Whether Delete unedited has anything to delete here.
+    pub(crate) fn any_unedited_shown(&self) -> bool {
+        self.unedited_shown().next().is_some()
+    }
+
+    /// Delete unedited: ask, with the clips shown that were never edited.
+    /// Without the edits folder the library didn't read clips' ids, so each
+    /// is read now: a clip whose original was deleted is still an edit.
+    pub(crate) fn ask_delete_unedited(&mut self) {
+        let read_ids = !self.settings.output_dir.join(store::DIR).is_dir();
+        let paths: Vec<PathBuf> = self
+            .unedited_shown()
+            .filter(|c| !self.renders.iter().any(|j| j.source == c.path))
+            .filter(|c| !read_ids || store::read_id(&c.path).is_none())
+            .map(|c| c.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.toast("No unedited clips here");
+        } else {
+            self.confirm_delete_unedited = Some(paths);
+        }
+    }
+
+    /// "Delete 12 unedited clips?": how many, and the space they take.
+    pub(crate) fn delete_unedited_dialog(&mut self, ctx: &egui::Context) {
+        let Some(paths) = self.confirm_delete_unedited.clone() else { return };
+        let permanently = self.settings.delete_permanently;
+        let bin = store::bin_name();
+        let n = paths.len();
+        let chosen: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+        let bytes: u64 = self.clips.iter().filter(|c| chosen.contains(&c.path)).map(|c| c.size_bytes).sum();
+        let (one, them) = if n == 1 { ("clip", "it") } else { ("clips", "them") };
+        let (mut yes, mut no) = (false, false);
+        let modal = ui_kit::dialog(ctx, "delete_unedited", 400.0, |ui| {
+            ui_kit::dialog_title(ui, &format!("Delete {n} unedited {one}?"));
+            ui_kit::dialog_text(ui, &format!("The {one} shown here that you never edited ({}). Edited clips and screenshots stay.", export_ui::human_bytes(bytes)));
+            if permanently {
+                ui_kit::dialog_text(ui, &format!("You can't get {them} back."));
+            } else {
+                ui_kit::hint(ui, &format!("You can get {them} back from the {bin}."));
+            }
+            ui_kit::dialog_buttons(ui, |ui| {
+                let label = if permanently { format!("Delete {n}") } else { format!("Move {n} to {bin}") };
+                yes = ui.add(ui_kit::danger_button(label)).clicked();
+                no = ui.add(ui_kit::button("Cancel", false).ghost()).clicked();
+            });
+        });
+        if yes {
+            self.confirm_delete_unedited = None;
+            self.selection.clear();
+            self.delete_now(&paths);
+        } else if no || ui_kit::Dismissed::dismissed(&modal) {
+            self.confirm_delete_unedited = None;
+        }
+    }
+
     /// Trim or delete an edited clip's original, in the background, as
     /// the editor's Save ▾ does when the edit's already saved.
     pub(crate) fn free_up_original(&mut self, target: store::EditTarget, how: FreeUp) {

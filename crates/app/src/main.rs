@@ -741,6 +741,8 @@ struct App {
     pub(crate) free_up: Option<free_up::Ask>,
     /// Delete original… from a clip's menu: the clip, while it's asked.
     pub(crate) confirm_delete_original: Option<PathBuf>,
+    /// Delete unedited: the clips it would delete, while it's asked.
+    pub(crate) confirm_delete_unedited: Option<Vec<PathBuf>>,
     pub(crate) free_up_batches: Vec<free_up::Batch>,
     /// The editor was opened from the player on this clip: closing it goes
     /// back there, not to the library (so cleaning up clips flows on).
@@ -1024,6 +1026,7 @@ impl App {
             confirm_delete: None,
             free_up: None,
             confirm_delete_original: None,
+            confirm_delete_unedited: None,
             free_up_batches: Vec::new(),
             last_view: None,
             tray,
@@ -1663,6 +1666,7 @@ impl eframe::App for App {
             || self.confirm_delete.is_some()
             || self.free_up.is_some()
             || self.confirm_delete_original.is_some()
+            || self.confirm_delete_unedited.is_some()
             || self.link_dialog.is_some()
             || self.confirm_reset
             || self.close_dialog
@@ -1718,6 +1722,7 @@ impl eframe::App for App {
         self.purge_dialog(&ctx);
         self.free_up_dialog(&ctx);
         self.delete_original_dialog(&ctx);
+        self.delete_unedited_dialog(&ctx);
         self.import_dialog(&ctx);
         self.link_dialog(&ctx);
         self.plans_dialog(&ctx);

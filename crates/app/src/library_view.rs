@@ -32,6 +32,9 @@ use crate::library_grid::{DAY_H, GridItem};
 /// The window is too narrow for the panel below this page width: its list
 /// moves into a menu on the title (Settings' too).
 pub(crate) const PANEL_FROM: f32 = 700.0;
+/// What Delete unedited does, on its button and menu items.
+const UNEDITED_TIP: &str = "Delete the clips shown here that you never edited. Edited clips and screenshots stay";
+
 /// What Free up space does, on its button and menu items.
 pub(crate) const FREE_UP_TIP: &str = "Trim or delete original recordings kept for edits, or make clips smaller by encoding them again";
 /// How long a freshly saved clip has its dot.
@@ -180,6 +183,12 @@ impl App {
                                 app.folded.set_all(&days, !all_folded);
                             }
                         }
+                        if app.any_unedited_shown() {
+                            ui_kit::menu_sep(ui);
+                            if Item::new("Delete unedited clips…").icon(icon::TRASH).danger().tip(UNEDITED_TIP).show(ui).clicked() {
+                                head_action = Some(Action::DeleteUnedited);
+                            }
+                        }
                     });
                 } else {
                     let r = Btn::ghost(sort.label()).with_icon(icon::ARROWS_DOWN_UP).small().id("lib_sort").show(ui);
@@ -192,6 +201,9 @@ impl App {
                     });
                     if days.len() > 1 && Btn::ghost(fold_label).small().id("lib_fold").show(ui).clicked() {
                         app.folded.set_all(&days, !all_folded);
+                    }
+                    if app.any_unedited_shown() && Btn::ghost("Delete unedited").with_icon(icon::TRASH).small().id("lib_unedited").tip(UNEDITED_TIP).show(ui).clicked() {
+                        head_action = Some(Action::DeleteUnedited);
                     }
                 }
             },
@@ -1425,6 +1437,9 @@ impl App {
                 self.folded.set_all(days, !all_folded);
             }
         }
+        if self.any_unedited_shown() && Item::new("Delete unedited clips…").icon(icon::TRASH).danger().tip(UNEDITED_TIP).show(ui).clicked() {
+            action = Some(Action::DeleteUnedited);
+        }
         ui_kit::menu_sep(ui);
         if Item::new("Import clips…").icon(icon::DOWNLOAD_SIMPLE).tip("From another clipping app (NVIDIA, Medal, OBS, Steam…), a folder, or a .vibeclip file").show(ui).clicked() {
             action = Some(Action::Import);
@@ -1628,6 +1643,7 @@ impl App {
             Action::Import => self.open_import(),
             Action::FreeUp(paths) => self.ask_free_up(&paths),
             Action::DeleteOriginal(path) => self.confirm_delete_original = Some(path),
+            Action::DeleteUnedited => self.ask_delete_unedited(),
             // At once: it stays in the library, and the toast offers Undo.
             Action::DeleteFromCloud(paths) => self.delete_from_cloud(&paths),
         }

@@ -58,6 +58,12 @@ impl Clip {
         is_image(&self.path)
     }
 
+    /// A video here that was never edited: no edit of its own (a saved edit
+    /// gives a clip its id) and no original kept beside it.
+    pub fn unedited(&self) -> bool {
+        !self.is_image() && !self.cloud_only() && self.id.is_none() && self.original.is_none() && self.kept_bytes == 0
+    }
+
     /// When the clip was captured: parsed from our `clip_YYYY-MM-DD_HH-MM-SS` names
     /// (stable even if the file is copied), else the file's modified time.
     pub fn captured_at(&self) -> NaiveDateTime {
@@ -494,6 +500,29 @@ pub fn open_in_default_app(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unedited_is_a_video_here_never_edited() {
+        let clip = |name: &str| Clip {
+            path: PathBuf::from(name),
+            name: name.into(),
+            modified: SystemTime::UNIX_EPOCH,
+            created: None,
+            size_bytes: 1,
+            id: None,
+            original: None,
+            folder: None,
+            kept_bytes: 0,
+            cloud: None,
+        };
+        assert!(clip("clip_2026-01-01_00-00-00.mp4").unedited());
+        assert!(!clip("screenshot_2026-01-01_00-00-00.png").unedited(), "screenshots stay");
+        // Edited: it has an id, even once its original is deleted.
+        assert!(!Clip { id: Some("abcdef12".into()), ..clip("a.mp4") }.unedited());
+        assert!(!Clip { original: Some("o.mp4".into()), ..clip("a.mp4") }.unedited());
+        assert!(!Clip { kept_bytes: 5, ..clip("a.mp4") }.unedited());
+        assert!(!Clip { cloud: Some("x".into()), ..clip("a.mp4") }.unedited(), "only in the cloud: not here to delete");
+    }
 
     #[test]
     fn titles_and_names() {

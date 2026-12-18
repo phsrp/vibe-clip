@@ -300,6 +300,8 @@ pub(crate) enum Action {
     DeleteOriginal(PathBuf),
     /// "Delete from the cloud?" for these clips.
     DeleteFromCloud(Vec<PathBuf>),
+    /// Ask to delete the clips shown that were never edited.
+    DeleteUnedited,
 }
 
 impl App {
