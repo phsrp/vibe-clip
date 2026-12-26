@@ -1235,6 +1235,14 @@ pub struct Binned {
     entries: Vec<(PathBuf, crate::cloud::Entry, bool)>,
 }
 
+impl Binned {
+    /// A clip in no collection moved to the Bin: what went, and its moments.
+    pub(crate) fn add(&mut self, items: Vec<store::Trashed>, clip: PathBuf, moments: crate::moments::Moments) {
+        self.items.extend(items);
+        self.clips.push((clip, moments, Vec::new()));
+    }
+}
+
 /// How clips are deleted.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Deleting {

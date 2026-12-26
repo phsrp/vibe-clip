@@ -86,6 +86,7 @@ mod shortcuts;
 mod sound;
 mod sources_ui;
 mod star;
+mod storage_limit;
 mod store;
 mod thumbs;
 mod tray;
@@ -743,6 +744,8 @@ struct App {
     pub(crate) confirm_delete_original: Option<PathBuf>,
     /// Delete unedited: the clips it would delete, while it's asked.
     pub(crate) confirm_delete_unedited: Option<Vec<PathBuf>>,
+    /// Settings' Storage limit (see `storage_limit.rs`).
+    pub(crate) storage_limit: storage_limit::State,
     pub(crate) free_up_batches: Vec<free_up::Batch>,
     /// The editor was opened from the player on this clip: closing it goes
     /// back there, not to the library (so cleaning up clips flows on).
@@ -1027,6 +1030,7 @@ impl App {
             free_up: None,
             confirm_delete_original: None,
             confirm_delete_unedited: None,
+            storage_limit: Default::default(),
             free_up_batches: Vec::new(),
             last_view: None,
             tray,
@@ -1667,6 +1671,7 @@ impl eframe::App for App {
             || self.free_up.is_some()
             || self.confirm_delete_original.is_some()
             || self.confirm_delete_unedited.is_some()
+            || self.storage_limit.asking()
             || self.link_dialog.is_some()
             || self.confirm_reset
             || self.close_dialog
@@ -1723,6 +1728,7 @@ impl eframe::App for App {
         self.free_up_dialog(&ctx);
         self.delete_original_dialog(&ctx);
         self.delete_unedited_dialog(&ctx);
+        self.storage_limit_dialog(&ctx);
         self.import_dialog(&ctx);
         self.link_dialog(&ctx);
         self.plans_dialog(&ctx);
@@ -1885,6 +1891,7 @@ impl eframe::App for App {
         self.tell_control();
         self.handle_close(ctx);
         self.every_second();
+        self.pump_storage_limit(ctx);
         self.keep_open(ctx);
         // A steady tick, also while hidden (nothing else wakes it then).
         ctx.request_repaint_after(if !self.rec_state.idle() { Duration::from_millis(100) } else { Duration::from_millis(300) });

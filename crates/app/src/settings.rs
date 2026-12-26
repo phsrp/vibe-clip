@@ -1756,6 +1756,9 @@ pub struct RecordSettings {
     /// Deleting a clip removes it for good instead of moving it to the
     /// Recycle Bin / Trash (then it asks first).
     pub delete_permanently: bool,
+    /// Vibe Clip: past this many GB, the oldest clips never edited go to the
+    /// Recycle Bin (`storage_limit.rs`). `None`: no limit.
+    pub storage_limit_gb: Option<u32>,
     /// With a plan: clips go up to cloud storage by themselves, and an edited
     /// one again as its new version.
     pub cloud_backup: bool,
@@ -1872,6 +1875,7 @@ impl Default for RecordSettings {
             game_folders: Default::default(),
             game_details: true,
             delete_permanently: false,
+            storage_limit_gb: None,
             cloud_backup: true,
             keep_local_days: None,
             library_sort: LibrarySort::Newest,

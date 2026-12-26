@@ -913,7 +913,7 @@ impl App {
 
     /// A game's being played (or recorded, or streamed): nothing goes up,
     /// and newer versions wait.
-    fn playing(&self) -> bool {
+    pub(crate) fn playing(&self) -> bool {
         self.rec_state.recording || self.rec_state.streaming || (self.rec_state.clipping && self.clipped_game.is_some())
     }
 

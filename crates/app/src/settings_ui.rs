@@ -122,6 +122,9 @@ impl Filter {
     }
 }
 
+/// What finds Storage limit in Settings' search.
+const STORAGE_LIMIT_WORDS: &[&str] = &["storage limit", "disk space", "clean up", "oldest clips"];
+
 /// Whether a group has rows the search finds (with nothing typed, whether
 /// it's on this system at all).
 fn group_matches(name: &str, f: &Filter) -> bool {
@@ -132,7 +135,7 @@ fn group_matches(name: &str, f: &Filter) -> bool {
         "File" => f.shows(CODEC_WORDS) || f.shows(QUALITY_WORDS) || f.shows(ENCODER_WORDS) || f.shows(FORMAT_WORDS),
         "Capture" => SCREEN_CAPTURE && f.shows(SCREEN_CAPTURE_WORDS),
         "Streaming" => capture::STREAMING && f.shows(STREAM_WORDS),
-        "Clips" => f.shows(&["clips folder", "location", "directory", "folder per game", "name clips after what happened", "game events", "osu", "names", "delete", "trash", "permanently", "output", "titles", "recycle"]),
+        "Clips" => f.shows(&["clips folder", "location", "directory", "folder per game", "name clips after what happened", "game events", "osu", "names", "delete", "trash", "permanently", "output", "titles", "recycle"]) || f.shows(STORAGE_LIMIT_WORDS),
         "Screenshots" => capture::SCREENSHOTS && f.shows(&["screenshots", "take a screenshot", "shortcut", "hotkey", "format", "png", "jpg", "jpeg", "copy", "clipboard", "paste", "keyboard"]),
         "Saved sound" => f.shows(&["play a sound when a clip is saved", "sound", "volume", "record the sound", "in clip", "add your own"]),
         "Shortcuts" => f.shows(&["shortcuts", "hotkey", "keyboard", "save clip", "take a screenshot", "start or stop clipping", "start or stop recording", "fullscreen games", "input monitoring", "permission", "system settings"]),
@@ -751,6 +754,11 @@ impl App {
                     if Btn::normal("Change").small().show(ui).clicked()
                         && let Some(dir) = rfd::FileDialog::new().set_directory(&self.settings.output_dir).pick_folder()
                     {
+                        // The limit was for the clips in the last folder:
+                        // another may be full of videos to keep.
+                        if self.settings.output_dir != dir && self.settings.storage_limit_gb.take().is_some() {
+                            self.toast_icon(icon::HARD_DRIVE, "The storage limit is off for the new folder. Set it again if you want it there.");
+                        }
                         self.settings.output_dir = dir;
                         self.refresh_clips();
                     }
@@ -792,6 +800,9 @@ impl App {
                         self.settings.delete_permanently = i == 1;
                     }
                 });
+            }
+            if f.shows(STORAGE_LIMIT_WORDS) {
+                self.storage_limit_row(l);
             }
         });
     }

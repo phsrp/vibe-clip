@@ -19,6 +19,8 @@ Changed by phsrp, starting 9 November 2026 (every change is in this repository's
 - Custom audio tracks like OBS's (Sources → Sound → Tracks): named, in your order, shared by any sources.
 - Games that no list knows are found by how they run (full screen and drawing 3D).
 - The mouse wheel scrolls as many lines a notch as Windows does (egui's own is one).
+- Delete unedited: one button for the clips you never edited.
+- Storage limit (Settings, off at first): past a size you pick, the oldest clips you never edited go to the Recycle Bin.
 
 Misc:
 - Removed saving clips by voice.
