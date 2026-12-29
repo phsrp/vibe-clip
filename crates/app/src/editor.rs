@@ -1151,6 +1151,17 @@ impl Ready {
         }
     }
 
+    /// Make track `i` mono, or as it was recorded again.
+    fn toggle_mono(&mut self, i: usize) {
+        let Some(track) = self.edit.tracks.get(i) else { return };
+        let mono = match track.mono {
+            Some(_) => None,
+            None => Some(self.pcm.tracks().get(i).map_or(0.5, |t| t.mono_scale())),
+        };
+        self.push_undo(self.edit.clone());
+        self.edit.tracks[i].mono = mono;
+    }
+
     /// Track `i`'s volume typed in, as it is at `t`: a flat one is set to
     /// it; a curve goes up or down as a whole until it's there (as dragging
     /// its line does).
@@ -2418,6 +2429,7 @@ impl Ready {
             } else {
                 format!("{} points", track.points.len())
             };
+            let sub = if track.mono.is_some() && heard { format!("Mono, {sub}") } else { sub };
             let glyph = lane_icon(&name);
             let tc = if heard { pal.text } else { pal.text3 };
             ap.text(Pos2::new(head.left() + 24.0, head.center().y), Align2::CENTER_CENTER, glyph, FontId::proportional(15.0), pal.text3);
@@ -2468,6 +2480,8 @@ impl Ready {
             let track = &self.edit.tracks[i];
             let (muted, flat) = (track.muted, track.points.is_empty() && (track.gain - 1.0).abs() < 0.005);
             let has_points = !track.points.is_empty();
+            // How loud each side is has to be known: once it's all decoded.
+            let (mono, can_mono) = (track.mono.is_some(), self.pcm.is_done());
             let now_t = self.player.time();
             let shown = crate::ui_kit::db_edit_text(track.db_at(now_t), media::SILENT_DB);
             let mut pick = None;
@@ -2482,6 +2496,9 @@ impl Ready {
                 }
                 if Item::new(if solo_before == Some(i) { "Stop soloing" } else { "Solo" }).icon(icon::HEADPHONES).show(ui).clicked() {
                     pick = Some(1);
+                }
+                if Item::new("Mono").check(mono).enabled(can_mono).tip(MONO_TIP).show(ui).clicked() {
+                    pick = Some(4);
                 }
                 crate::ui_kit::menu_sep(ui);
                 if Item::new("Reset volume to 0 dB").icon(icon::ARROW_COUNTER_CLOCKWISE).enabled(!flat).show(ui).clicked() {
@@ -2511,6 +2528,7 @@ impl Ready {
                     self.edit.tracks[i].points.clear();
                     self.edit.tracks[i].gain = media::from_db(db);
                 }
+                Some(4) => self.toggle_mono(i),
                 _ => {}
             }
         }
@@ -2603,6 +2621,7 @@ impl Ready {
                 Level(usize, f32),
                 Flatten(usize),
                 Mute(usize),
+                Mono(usize),
                 RemovePoint(usize, usize),
                 PointLevel(usize, usize, f32),
                 Typed(usize, f32),
@@ -2611,6 +2630,7 @@ impl Ready {
             let can_split = self.split_at(t).is_some();
             let at_playhead = self.part_at(self.player.time());
             let vol_t = self.info.snap(t);
+            let can_mono = self.pcm.is_done();
             let mut act = None;
             // A volume menu has a field to type it into, which a click
             // into mustn't close.
@@ -2672,6 +2692,9 @@ impl Ready {
                         if Item::new(if track.muted { "Unmute" } else { "Mute" }).icon(icon::SPEAKER_X).show(ui).clicked() {
                             act = Some(Act::Mute(i));
                         }
+                        if Item::new("Mono").check(track.mono.is_some()).enabled(can_mono).tip(MONO_TIP).show(ui).clicked() {
+                            act = Some(Act::Mono(i));
+                        }
                     }
                     Spot::Point(i, k) => {
                         if let Some(pt) = self.edit.tracks.get(i).and_then(|t| t.points.get(k)) {
@@ -2718,6 +2741,7 @@ impl Ready {
                     self.push_undo(self.edit.clone());
                     self.edit.tracks[i].muted = !self.edit.tracks[i].muted;
                 }
+                Some(Act::Mono(i)) => self.toggle_mono(i),
                 Some(Act::RemovePoint(i, k)) => self.remove_point(i, k),
                 Some(Act::Typed(i, db)) => self.set_level_at(i, vol_t, db),
                 Some(Act::Speed(k, s)) => {
@@ -3015,15 +3039,19 @@ fn suggest_new_name(title: &str, dir: &Path, ext: &str, pending: &[PathBuf]) -> 
         .unwrap_or_else(|| name(1))
 }
 
+/// What Mono does, on a track's menus.
+const MONO_TIP: &str = "Both sides play the same sound, as loud as before: for a voice you only hear in one ear";
+
 fn same_edit(a: &Edit, b: &Edit) -> bool {
     a.output == b.output
+        && a.speed == b.speed
         && (a.start - b.start).abs() < 1e-6
         && (a.end - b.end).abs() < 1e-6
         && a.cuts.len() == b.cuts.len()
         && a.cuts.iter().zip(&b.cuts).all(|(x, y)| (x.from - y.from).abs() < 1e-6 && (x.to - y.to).abs() < 1e-6)
         && a.tracks.len() == b.tracks.len()
         && a.tracks.iter().zip(&b.tracks).all(|(x, y)| {
-            x.muted == y.muted && (x.gain - y.gain).abs() < 1e-4 && x.points == y.points
+            x.muted == y.muted && (x.gain - y.gain).abs() < 1e-4 && x.points == y.points && x.mono == y.mono
         })
 }
 
@@ -3420,5 +3448,25 @@ mod split_tests {
         let s = split(900.0, 8.0, 12.0, None);
         assert!((s.picture - 300.0).abs() < 0.01, "{}", s.picture);
         assert_eq!((s.lane, s.cut), (AUDIO_H, true));
+    }
+}
+
+#[cfg(test)]
+mod same_edit_tests {
+    use super::*;
+
+    /// A track made mono, or only a part's speed changed, is a change: there's
+    /// something to save, and to undo.
+    #[test]
+    fn mono_and_speed_are_changes() {
+        let track = media::TrackEdit { index: 1, gain: 1.0, muted: false, points: Vec::new(), mono: None };
+        let edit = Edit { start: 0.0, end: 10.0, cuts: Vec::new(), tracks: vec![track], output: Default::default(), speed: Vec::new() };
+        assert!(same_edit(&edit, &edit.clone()));
+        let mut mono = edit.clone();
+        mono.tracks[0].mono = Some(1.0);
+        assert!(!same_edit(&edit, &mono));
+        let mut fast = edit.clone();
+        fast.set_speed(2.0, 4.0, 2.0);
+        assert!(!same_edit(&edit, &fast));
     }
 }

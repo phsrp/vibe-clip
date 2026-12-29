@@ -474,9 +474,28 @@ pub struct TrackEdit {
     pub muted: bool,
     #[serde(default)]
     pub points: Vec<VolumePoint>,
+    /// Made mono (Vibe Clip): both sides play the two added together, times
+    /// this ([`pcm::PcmTrack::mono_scale`]). None: as recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mono: Option<f32>,
+}
+
+/// Both sides of a frame made one, `scale` times their sum (None: as it is).
+#[inline]
+pub fn to_mono(scale: Option<f32>, (l, r): (f32, f32)) -> (f32, f32) {
+    match scale {
+        Some(k) => ((l + r) * k, (l + r) * k),
+        None => (l, r),
+    }
 }
 
 impl TrackEdit {
+    /// A frame of its sound as this edit plays it, before the volume.
+    #[inline]
+    pub fn sides(&self, frame: (f32, f32)) -> (f32, f32) {
+        to_mono(self.mono, frame)
+    }
+
     /// Volume in dB at source time `t` (ignores mute).
     pub fn db_at(&self, t: f64) -> f32 {
         let pts = &self.points;
@@ -503,7 +522,7 @@ impl TrackEdit {
 
     /// Whether this track plays back exactly as recorded.
     pub fn is_unity(&self) -> bool {
-        !self.muted && self.points.iter().all(|p| p.db.abs() < 0.05) && (self.points.len() > 0 || (self.gain - 1.0).abs() < 0.005)
+        !self.muted && self.mono.is_none() && self.points.iter().all(|p| p.db.abs() < 0.05) && (self.points.len() > 0 || (self.gain - 1.0).abs() < 0.005)
     }
 
     /// An ffmpeg `volume` expression for this track, with `t` = seconds since `start`.
@@ -987,7 +1006,7 @@ impl Edit {
                 .iter()
                 // A track that wasn't in the clip's mix starts muted, so the rebuilt
                 // mix matches the original until you choose to bring it in.
-                .map(|a| TrackEdit { index: a.index, gain: 1.0, muted: !a.in_mix, points: Vec::new() })
+                .map(|a| TrackEdit { index: a.index, gain: 1.0, muted: !a.in_mix, points: Vec::new(), mono: None })
                 .collect(),
             output: Output::default(),
             speed: Vec::new(),
@@ -1944,7 +1963,12 @@ fn mux_audio(source: &Path, info: &ClipInfo, edit: &Edit, id: Option<&str>, vide
         // eval=frame re-evaluates per audio frame so keyframed volume ramps; `t`
         // there counts from where the input is read from (and the volume is
         // set before the parts are cut out, on the recording's own time).
-        let level = format!("[1:a:{}]volume='{}':eval=frame", t.index, t.volume_expr(from));
+        let mut level = format!("[1:a:{}]volume='{}':eval=frame", t.index, t.volume_expr(from));
+        // Made mono: as the preview does it (`TrackEdit::sides`), from two
+        // sides whatever the recording has.
+        if let Some(k) = t.mono {
+            level += &format!(",aformat=channel_layouts=stereo,pan=stereo|c0={k:.5}*c0+{k:.5}*c1|c1={k:.5}*c0+{k:.5}*c1");
+        }
         if let [(a, b)] = kept[..] {
             graph.push(format!("{level},atrim=start={a:.6}:end={b:.6},asetpts=PTS-STARTPTS{},{exact},asplit=2[m{i}][s{i}]", tempo(speeds[0])));
         } else {
@@ -2471,6 +2495,7 @@ mod tests {
             gain: 1.0,
             muted: false,
             points: vec![VolumePoint { t: 0.0, db: SILENT_DB }, VolumePoint { t: 1.0, db: 0.0 }],
+            mono: None,
         };
         // Halfway through the fade is halfway along the fader, not -48 dB.
         let mid = track.db_at(0.5);
@@ -2957,6 +2982,66 @@ mod cut_render_tests {
         for stream in 0..2 {
             let samples = decode_audio(&out, stream).unwrap().len() / 2;
             assert!(as_long_as(samples, 3.1), "sound {stream} lasts {} s, every track muted", samples as f64 / PREVIEW_RATE as f64);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A track made mono: a voice on the left only comes out on both sides,
+    /// as loud as it was, in the saved clip as in the preview; the other
+    /// track, a mono recording and the length stay as they were.
+    #[test]
+    fn a_track_made_mono_is_saved_on_both_sides() {
+        let dir = std::env::temp_dir().join(format!("hc-media-mono-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, out) = (dir.join("clip.mp4"), dir.join("saved.mp4"));
+        // The mix, a mic heard on the left, a game with different sides, and
+        // a recording of one channel.
+        let ok = ffmpeg()
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=30:duration=3"])
+            .args(["-f", "lavfi", "-i", "aevalsrc=0.3*sin(2*PI*300*t)|0:s=48000:d=3"])
+            .args(["-f", "lavfi", "-i", "aevalsrc=0.3*sin(2*PI*500*t)|0.1*sin(2*PI*900*t):s=48000:d=3"])
+            .args(["-f", "lavfi", "-i", "aevalsrc=0.2*sin(2*PI*700*t):s=48000:d=3"])
+            .args(["-filter_complex", "[1:a]asplit=2[a][b]", "-map", "0:v", "-map", "[a]", "-map", "[b]", "-map", "2:a", "-map", "3:a"])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-g", "30", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-metadata", "comment=vibe-clip:mix=1,2,3", "-metadata:s:a:0", "title=Mix", "-metadata:s:a:0", "handler_name=Mix"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let info = probe(&src).unwrap();
+        let mut edit = Edit::new(&info);
+        assert_eq!(edit.tracks.len(), 3);
+        assert!(edit.is_identity(&info));
+        // Track `i` of `file` as decoded: each side's loudness, and how far
+        // apart the sides get.
+        let rms = |v: &[f32], c: usize| (v.iter().skip(c).step_by(2).map(|x| x * x).sum::<f32>() / (v.len() / 2) as f32).sqrt();
+        let apart = |v: &[f32]| v.chunks_exact(2).map(|f| (f[0] - f[1]).abs()).fold(0.0f32, f32::max);
+        let near = |a: f32, b: f32| (a / b - 1.0).abs() < 0.03;
+        let was: Vec<Vec<f32>> = edit.tracks.iter().map(|t| decode_audio(&src, t.index).unwrap()).collect();
+        let whole = pcm::Pcm::from_tracks(was.clone());
+        for t in [0, 2] {
+            edit.tracks[t].mono = Some(whole.tracks()[t].mono_scale());
+        }
+        assert!(near(edit.tracks[0].mono.unwrap(), 1.0) && near(edit.tracks[2].mono.unwrap(), 0.5), "{:?}", edit.tracks);
+        assert!(!edit.is_identity(&info), "it's something to save");
+        // It's kept with the edit, and an edit from before there was mono opens.
+        let json = serde_json::to_string(&edit).unwrap();
+        assert_eq!(serde_json::from_str::<Edit>(&json).unwrap().tracks[0].mono, edit.tracks[0].mono);
+        assert!(!serde_json::to_string(&Edit::new(&info)).unwrap().contains("mono"));
+
+        for parts in [vec![(0.0, info.duration)], vec![(0.5, 1.2), (1.5, 2.5)]] {
+            edit.set_parts(&parts);
+            render_to(&src, &info, &edit, &out, None).unwrap();
+            let saved: Vec<Vec<f32>> = (0..4).map(|s| decode_audio(&out, s).unwrap()).collect();
+            assert!(apart(&saved[1]) < 0.01, "the mic is the same on both sides: {}", apart(&saved[1]));
+            assert!(near(rms(&saved[1], 0), rms(&was[0], 0)), "as loud as it was on the left: {} from {}", rms(&saved[1], 0), rms(&was[0], 0));
+            assert!(near(rms(&saved[2], 0), rms(&was[1], 0)) && near(rms(&saved[2], 1), rms(&was[1], 1)), "the game's sides stay apart");
+            assert!(near(rms(&saved[3], 0), rms(&was[2], 0)), "one channel stays as loud");
+            // The mix has the mic on its right too: more there than the game and the mono recording alone.
+            let without = (rms(&was[1], 1).powi(2) + rms(&was[2], 1).powi(2)).sqrt();
+            let with = (without.powi(2) + rms(&was[0], 0).powi(2)).sqrt();
+            assert!(near(rms(&saved[0], 1), with), "the mix's right: {} not {with}", rms(&saved[0], 1));
+            assert!((saved[1].len() as f64 / 2.0 / PREVIEW_RATE as f64 - edit.duration()).abs() < 0.05);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

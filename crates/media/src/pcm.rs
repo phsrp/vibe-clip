@@ -129,6 +129,23 @@ impl PcmTrack {
         self.copy(0, self.len())
     }
 
+    /// What to multiply the two sides' sum by to make this track mono as loud
+    /// as its louder side: ½ where they're alike, 1 where only one has sound
+    /// (as the recorder's Mono does). From what's decoded so far.
+    pub fn mono_scale(&self) -> f32 {
+        let n = self.len() / 2;
+        // A few million frames say it for any length.
+        let step = (n / 4_000_000).max(1);
+        let (mut left, mut right, mut sum) = (0f64, 0f64, 0f64);
+        for (l, r) in (0..n).step_by(step).filter_map(|i| self.frame(i)) {
+            let (l, r) = (f64::from(l), f64::from(r));
+            left += l * l;
+            right += r * r;
+            sum += (l + r) * (l + r);
+        }
+        if sum > 1e-9 { ((left.max(right) / sum).sqrt() as f32).clamp(0.5, 1.0) } else { 0.5 }
+    }
+
     /// Store interleaved stereo `samples` as frames from frame `at`; what's
     /// past the end is dropped. Returns the frames stored.
     fn store(&self, at: usize, samples: &[f32]) -> usize {

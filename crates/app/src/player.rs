@@ -1942,6 +1942,8 @@ struct Scrub {
     want: Vec<f32>,
     near: Vec<f32>,
     gains: Vec<f32>,
+    /// The tracks made mono, and by what (`TrackEdit::mono`).
+    mono: Vec<Option<f32>>,
     track_peak: Vec<f32>,
     /// Loudness, eased (fades in and out).
     level: f64,
@@ -1980,6 +1982,7 @@ impl Scrub {
             want: vec![0.0; Self::MATCH],
             near: vec![0.0; 2 * Self::SEARCH + Self::MATCH],
             gains: Vec::new(),
+            mono: Vec::new(),
             track_peak: Vec::new(),
             level: 0.0,
             last_target: -1.0,
@@ -2013,7 +2016,8 @@ impl Scrub {
     fn sample(&self, pcm: &Pcm, i: usize) -> (f32, f32) {
         let (mut l, mut r) = (0.0, 0.0);
         for (t, track) in pcm.tracks().iter().enumerate() {
-            if let Some((a, b)) = track.frame(i) {
+            if let Some(frame) = track.frame(i) {
+                let (a, b) = media::to_mono(self.mono.get(t).copied().flatten(), frame);
                 let g = self.gains.get(t).copied().unwrap_or(1.0);
                 l += a * g;
                 r += b * g;
@@ -2026,6 +2030,8 @@ impl Scrub {
     fn make(&mut self, pcm: &Pcm, tracks: &[TrackEdit], target: usize) {
         self.gains.clear();
         self.gains.extend(tracks.iter().map(|tr| tr.gain_at(target as f64 / PREVIEW_RATE as f64)));
+        self.mono.clear();
+        self.mono.extend(tracks.iter().map(|tr| tr.mono));
         let start = match self.prev {
             None => target,
             Some(prev) => {
@@ -2082,6 +2088,7 @@ impl Scrub {
             let peak = (start..start + Self::HOP)
                 .step_by(8)
                 .filter_map(|i| track.frame(i))
+                .map(|frame| media::to_mono(self.mono.get(t).copied().flatten(), frame))
                 .map(|(l, r)| l.abs().max(r.abs()) * g)
                 .fold(0.0f32, f32::max);
             self.track_peak[t] = peak;
@@ -2350,12 +2357,14 @@ fn mixer(shared: Arc<Shared>, out_rate: f64, channels: usize) -> impl FnMut(&mut
             let (mut l, mut r) = (0.0f32, 0.0f32);
             for (t, track) in pcm.tracks().iter().enumerate() {
                 // Not decoded yet (just opened, jumped far ahead): silence.
-                if let Some((a, b)) = read(track, pos, frac) {
+                if let Some(frame) = read(track, pos, frac) {
+                    let mono = tracks.get(t).and_then(|e| e.mono);
+                    let (a, b) = media::to_mono(mono, frame);
                     let g = gains.get(t).copied().unwrap_or(1.0);
                     let (mut tl, mut tr) = (a * g, b * g);
                     if let Some((other, w)) = across {
                         let g = tracks.get(t).map_or(1.0, |e| e.gain_at(other as f64 / PREVIEW_RATE as f64));
-                        let (a, b) = read(track, other, frac).unwrap_or_default();
+                        let (a, b) = media::to_mono(mono, read(track, other, frac).unwrap_or_default());
                         (tl, tr) = (tl * (1.0 - w) + a * g * w, tr * (1.0 - w) + b * g * w);
                     }
                     l += tl;
@@ -2548,7 +2557,7 @@ mod tests {
         let pcm = &*Pcm::from_tracks(pcm.to_vec());
         let rate = 48_000.0;
         let mut s = Scrub::new(rate);
-        let tracks = [TrackEdit { index: 0, gain: 1.0, muted: false, points: Vec::new() }];
+        let tracks = [TrackEdit { index: 0, gain: 1.0, muted: false, points: Vec::new(), mono: None }];
         let mut out = Vec::new();
         let mut target = start;
         let block = 480; // 10 ms callbacks
@@ -2593,7 +2602,7 @@ mod tests {
         let pcm = Pcm::from_tracks(pcm);
         let rate = 48_000.0;
         let mut s = Scrub::new(rate);
-        let tracks = [TrackEdit { index: 0, gain: 1.0, muted: false, points: Vec::new() }];
+        let tracks = [TrackEdit { index: 0, gain: 1.0, muted: false, points: Vec::new(), mono: None }];
         let mut out = Vec::new();
         for k in 0..60 {
             // Moving through the 440 Hz part, then a jump into the 880 Hz part.
@@ -2717,7 +2726,7 @@ mod tests {
     #[test]
     fn the_sound_comes_back_in_where_the_picture_is() {
         settled();
-        let tracks = vec![TrackEdit { index: 0, gain: 1.0, muted: false, points: Vec::new() }];
+        let tracks = vec![TrackEdit { index: 0, gain: 1.0, muted: false, points: Vec::new(), mono: None }];
         let shared = shared_for(Pcm::from_tracks(vec![tone(440.0, 10.0)]), tracks);
         let mut mix = mixer(shared.clone(), 48_000.0, 2);
         let mut out = vec![0.0f32; 960];
@@ -2740,6 +2749,41 @@ mod tests {
         let t2 = uptime_us();
         let came_in = shared.pos.load(Ordering::Relaxed) as f64 - 480.0;
         assert!(came_in >= picture - 1.0 && came_in <= picture + (t2 - t1) * per_us + 1.0, "the sound came in at {came_in}, the picture was at {picture}");
+    }
+
+    /// A track made mono plays the same on both sides, as loud as its one side
+    /// was, playing and scrubbing; one that isn't stays on its own side.
+    #[test]
+    fn a_mono_track_plays_on_both_sides() {
+        settled();
+        let left: Vec<f32> = tone(440.0, 4.0).chunks_exact(2).flat_map(|f| [f[0], 0.0]).collect();
+        let pcm = Pcm::from_tracks(vec![left]);
+        let scale = pcm.tracks()[0].mono_scale();
+        assert!((scale - 1.0).abs() < 1e-3, "{scale}");
+        let peak = |out: &[f32], c: usize| out.iter().skip(c).step_by(2).fold(0.0f32, |a, &b| a.max(b.abs()));
+        for mono in [None, Some(scale)] {
+            let tracks = vec![TrackEdit { index: 0, gain: 1.0, muted: false, points: Vec::new(), mono }];
+            let shared = shared_for(pcm.clone(), tracks.clone());
+            let mut mix = mixer(shared.clone(), 48_000.0, 2);
+            let mut played = vec![0.0f32; 9600];
+            shared.set_pos(48_000);
+            shared.start();
+            mix(&mut played, std::time::Duration::ZERO);
+            let mut s = Scrub::new(48_000.0);
+            let mut scrubbed = Vec::new();
+            for k in 0..30 {
+                let mut buf = vec![0.0f32; 960];
+                s.render(&mut buf, 2, &pcm, &tracks, (1.0 + k as f64 * 0.01) * PREVIEW_RATE as f64, true);
+                scrubbed.extend(buf);
+            }
+            for out in [played, scrubbed] {
+                assert!((peak(&out, 0) - 0.5).abs() < 0.03, "as loud as it was: {}", peak(&out, 0));
+                match mono {
+                    None => assert_eq!(peak(&out, 1), 0.0),
+                    Some(_) => assert!(out.chunks_exact(2).all(|f| (f[0] - f[1]).abs() < 1e-6)),
+                }
+            }
+        }
     }
 
     /// Noise (like game sound: no two slices alike), stereo, at the source rate.

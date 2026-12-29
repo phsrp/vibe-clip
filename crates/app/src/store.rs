@@ -639,7 +639,7 @@ mod free_up_tests {
             start: 4.3,
             end: 6.0,
             cuts: vec![media::Cut { from: 5.2, to: 5.5 }],
-            tracks: vec![media::TrackEdit { index: 1, gain: 1.0, muted: false, points: vec![media::VolumePoint { t: 5.0, db: -6.0 }] }],
+            tracks: vec![media::TrackEdit { index: 1, gain: 1.0, muted: false, points: vec![media::VolumePoint { t: 5.0, db: -6.0 }], mono: None }],
             output: Default::default(),
             speed: Vec::new(),
         };

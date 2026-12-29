@@ -16,6 +16,7 @@ Changed by phsrp, starting 9 November 2026 (every change is in this repository's
 - Themes: Default (HasteClip's look), Gruvbox and Rosé Pine, each in dark and light (Settings → App).
 - Clips trimmed by other recorders (Medal's, with an MP4 edit list) play with their sound in sync.
 - The editor can change the speed of each part of a clip (right-click a part → Speed), keeping voices' pitch.
+- The editor can make a track mono (right-click it → Mono), for a voice you only hear in one ear.
 - Custom audio tracks like OBS's (Sources → Sound → Tracks): named, in your order, shared by any sources.
 - Games that no list knows are found by how they run (full screen and drawing 3D).
 - The mouse wheel scrolls as many lines a notch as Windows does (egui's own is one).
