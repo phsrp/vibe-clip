@@ -1,6 +1,6 @@
 # Vibe Clip
 
-A clip recorder and editor for Windows: it keeps the last few minutes of your game ready, so you can press a key when something happens, trim it and share it.
+A fork of hasteclip, and alternative to medal, with extra features
 
 > **Vibe Clip is a modified version of [HasteClip](https://github.com/hasteclip/hasteclip) by Kaillr.**
 > Nearly all of it (the recorder, frame blending, editor, player, library and interface) is HasteClip's work, used under the GNU GPL v3. Vibe Clip is not HasteClip, and isn't made or endorsed by its authors. If you want the original, get [HasteClip](https://github.com/hasteclip/hasteclip/releases/latest).
